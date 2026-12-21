@@ -25,7 +25,14 @@ fn main() {
     let sw = 1440;
     let sh = 900;
     let mut desktop = Canvas::new(sw, sh, 1., 0, 0, sw, sh);
-    for (i, p) in desktop.pix.data_mut().chunks_exact_mut(4).enumerate() {
+    for (i, p) in desktop
+        .pix
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let rgb = art::wallpaper(
             (i % sw as usize) as f32,
             (i / sw as usize) as f32,
@@ -127,9 +134,11 @@ mod integration {
         assert!(c
             .pix
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[..3].iter().all(|&v| v <= p[3])));
-        assert!(c.pix.data().chunks_exact(4).any(|p| p[3] > 150));
+        assert!(c.pix.data().as_chunks::<4>().0.iter().any(|p| p[3] > 150));
     }
     #[test]
     fn desktop_surfaces_at_laptop_scaling() {

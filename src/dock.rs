@@ -697,7 +697,9 @@ mod tests {
             assert!(c
                 .pix
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[3] > 0 && p[..3].iter().all(|&v| v <= p[3])));
         }
     }

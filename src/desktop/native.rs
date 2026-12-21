@@ -161,7 +161,12 @@ impl Surface {
         }
         let Some(s) = slot.as_mut() else { return false };
         let buf = std::slice::from_raw_parts_mut(s.bits, c.pix.data().len());
-        for (dst, src) in buf.chunks_exact_mut(4).zip(c.pix.data().chunks_exact(4)) {
+        for (dst, src) in buf
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(c.pix.data().as_chunks::<4>().0)
+        {
             dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
         s.move_to(h, p, alpha)
@@ -387,37 +392,6 @@ pub unsafe fn thumbnails(host: HWND, switch: &dock::Switcher, scale: f32) -> Vec
     list
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // Exercise real Win32 DIB uploads on a Windows runner without registering
-    // appbars, touching device settings or showing anything on its desktop.
-    #[test]
-    fn layered_windows_upload_resize_and_destroy() {
-        unsafe {
-            let handles = create().unwrap();
-            for h in handles {
-                let mut slot = None;
-                for scale in [1.0, 1.5, 1.5, 2.] {
-                    let mut c = Canvas::new(180, 64, scale, 0, 0, 1440, 900);
-                    c.glass(3., 3., 174., 58., 20.);
-                    assert!(Surface::present(
-                        &mut slot,
-                        h,
-                        &c,
-                        POINT { x: 0, y: 0 },
-                        255
-                    ));
-                    let mut rc = RECT::default();
-                    assert_ne!(GetWindowRect(h, &mut rc), 0);
-                    assert_eq!(rc.right - rc.left, c.pix.width() as i32);
-                }
-                assert_ne!(DestroyWindow(h), 0);
-            }
-        }
-    }
-}
-
 /// Two process-counter reads per measurement. No background sampler.
 pub unsafe fn counters() -> Option<(u64, usize, usize)> {
     use windows_sys::Win32::System::ProcessStatus::{
@@ -425,8 +399,10 @@ pub unsafe fn counters() -> Option<(u64, usize, usize)> {
     };
     let process = GetCurrentProcess();
     let mut ticks = [FILETIME::default(); 4];
-    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
-    m.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut m = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
     if GetProcessTimes(
         process,
         &mut ticks[0],
@@ -520,6 +496,37 @@ impl Drop for DesktopWatch {
         for &hook in &self.0 {
             unsafe {
                 UnhookWinEvent(hook);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Exercise real Win32 DIB uploads on a Windows runner without registering
+    // appbars, touching device settings or showing anything on its desktop.
+    #[test]
+    fn layered_windows_upload_resize_and_destroy() {
+        unsafe {
+            let handles = create().unwrap();
+            for h in handles {
+                let mut slot = None;
+                for scale in [1.0, 1.5, 1.5, 2.] {
+                    let mut c = Canvas::new(180, 64, scale, 0, 0, 1440, 900);
+                    c.glass(3., 3., 174., 58., 20.);
+                    assert!(Surface::present(
+                        &mut slot,
+                        h,
+                        &c,
+                        POINT { x: 0, y: 0 },
+                        255
+                    ));
+                    let mut rc = RECT::default();
+                    assert_ne!(GetWindowRect(h, &mut rc), 0);
+                    assert_eq!(rc.right - rc.left, c.pix.width() as i32);
+                }
+                assert_ne!(DestroyWindow(h), 0);
             }
         }
     }

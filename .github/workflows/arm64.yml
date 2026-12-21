@@ -62,6 +62,18 @@ jobs:
             [DllImport("user32.dll")]
             static extern uint GetGuiResources(IntPtr process, uint type);
 
+            [DllImport("user32.dll")]
+            static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+            static extern int GetClassName(IntPtr wnd, System.Text.StringBuilder text, int length);
+            static string Describe(IntPtr wnd) {
+              var cls = new System.Text.StringBuilder(100);
+              GetClassName(wnd, cls, 100);
+              GetWindowThreadProcessId(wnd, out uint owner);
+              GetClientRect(wnd, out Rect rect);
+              return String.Format("hwnd={0} pid={1} class={2} visible={3} size={4}x{5}",
+                wnd, owner, cls, IsWindowVisible(wnd), rect.right, rect.bottom);
+            }
             static IntPtr Wait(Process p, string title, bool visible) {
               var timer = Stopwatch.StartNew();
               do {
@@ -71,7 +83,10 @@ jobs:
                     pid == p.Id && IsWindowVisible(h) == visible) return h;
                 Thread.Sleep(15);
               } while (timer.ElapsedMilliseconds < 15000);
-              throw new Exception("Timed out waiting for " + title + " visible=" + visible);
+              foreach (string surface in new[] { "Tide", "Tide Dock", "Tide Clock", "Tide Windows", "Tide Switcher", "Tide Control Center", "Tide Search" })
+                Console.WriteLine(surface + " " + Describe(FindWindow("Tide.Glass.Shell.v1", surface)));
+              throw new Exception("Timed out waiting for " + title + " visible=" + visible +
+                " target PID=" + p.Id + " foreground " + Describe(GetForegroundWindow()));
             }
             static void Send(IntPtr h, uint id, int w = 0, int l = 0) {
               if (!PostMessage(h, id, (IntPtr)w, (IntPtr)l))
@@ -107,6 +122,7 @@ jobs:
               Exercise(p, "Tide Windows", "Tide Switcher", true);
             }
             public static string Check(Process p) {
+              Console.WriteLine("Initial foreground " + Describe(GetForegroundWindow()));
               var bar = Wait(p, "Tide", true);
               Wait(p, "Tide Clock", true);
               Wait(p, "Tide Dock", true);

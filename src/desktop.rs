@@ -158,7 +158,18 @@ impl Ui {
             let hidden = self.full || (edge(i).is_some() && edge(i) == self.intent.shown);
             let want = !hidden;
             if (IsWindowVisible(self.h[i]) != 0) != want {
-                ShowWindow(self.h[i], if want { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                // A launcher can supply a hidden STARTUPINFO show state.
+                // Establish our explicit visibility without taking focus.
+                let visibility = if want { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                SetWindowPos(
+                    self.h[i],
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | visibility,
+                );
             }
         }
     }
@@ -704,16 +715,8 @@ impl Ui {
                 }
             }
             HIDE => self.hide_switch(),
-            TRACK => {
-                if self.overlay == Some(PANEL) {
-                    self.track();
-                }
-            }
-            DRAG => {
-                if self.drag.is_some() {
-                    self.paint(PANEL);
-                }
-            }
+            TRACK if self.overlay == Some(PANEL) => self.track(),
+            DRAG if self.drag.is_some() => self.paint(PANEL),
             _ => {}
         }
     }

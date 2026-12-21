@@ -32,7 +32,8 @@ unsafe fn class_name(hwnd: HWND) -> String {
 fn shell(class: &str) -> bool {
     matches!(
         class,
-        "Progman"
+        "#32769"
+            | "Progman"
             | "WorkerW"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
@@ -143,9 +144,11 @@ unsafe fn render_icon(icon: HICON) -> Option<Pixmap> {
             let (black, white) = std::slice::from_raw_parts(ptr, 2 * n).split_at(n);
             for ((out, b), w) in pix
                 .data_mut()
-                .chunks_exact_mut(4)
-                .zip(black.chunks_exact(4))
-                .zip(white.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(black.as_chunks::<4>().0)
+                .zip(white.as_chunks::<4>().0)
             {
                 let alpha = 255 - w[1].saturating_sub(b[1]);
                 out.copy_from_slice(&[b[2].min(alpha), b[1].min(alpha), b[0].min(alpha), alpha]);
@@ -157,7 +160,7 @@ unsafe fn render_icon(icon: HICON) -> Option<Pixmap> {
     }
     DeleteObject(bitmap);
     DeleteDC(dc);
-    (ok && pix.data().chunks_exact(4).any(|p| p[3] != 0)).then_some(pix)
+    (ok && pix.data().as_chunks::<4>().0.iter().any(|p| p[3] != 0)).then_some(pix)
 }
 
 unsafe fn icon_handle(hwnd: HWND, deadline: Instant) -> usize {
@@ -349,6 +352,9 @@ fn covers_primary(r: RECT, width: i32, height: i32) -> bool {
 pub unsafe fn fullscreen() -> bool {
     let hwnd = GetForegroundWindow();
     if hwnd.is_null()
+        || hwnd == GetDesktopWindow()
+        || IsWindowVisible(hwnd) == 0
+        || cloaked(hwnd)
         || pid(hwnd) == GetCurrentProcessId()
         || hwnd == GetShellWindow()
         || IsIconic(hwnd) != 0
@@ -499,6 +505,7 @@ mod tests {
         assert!(!eligible(0, true));
         assert!(shell("WorkerW"));
         assert!(!shell("CabinetWClass"));
+        assert!(shell("#32769"));
     }
     #[test]
     fn app_must_intersect_the_primary_display() {
@@ -559,7 +566,9 @@ mod tests {
                 let pix = render_icon(icon).unwrap();
                 assert!(pix
                     .data()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|px| px.iter().all(|v| *v <= px[3])));
             }
             assert!(render_icon(null_mut()).is_none());

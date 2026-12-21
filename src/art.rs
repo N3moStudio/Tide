@@ -41,7 +41,12 @@ impl Landscape {
             let (x, y) = (random(), random() * 0.56);
             let sy = 0.02 + random() * 0.06;
             let radius = 0.12 + random() * 0.27;
-            for (row, strip) in clouds.chunks_exact_mut(AIR + 1).enumerate() {
+            for (row, strip) in clouds
+                .as_chunks_mut::<{ AIR + 1 }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 let dy = (row as f32 / AIR as f32 - y) * 0.58 / sy;
                 if dy.abs() >= radius {
                     continue;
@@ -513,7 +518,13 @@ impl Lens {
             sh.max(1) as f32,
         );
         let bevel = (r * 0.4).clamp(3., 9.).min(w.min(h) * 0.5);
-        for (i, pixel) in tile.data_mut().chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in tile
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let u = ((left as usize + i % width) as f32 + 0.5) / scale - x;
             let v = ((top as usize + i / width) as f32 + 0.5) / scale - y;
             let dx = u - 0.5 * w;
@@ -592,7 +603,9 @@ mod tests {
         assert!(c
             .pix
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[..3].iter().all(|c| *c <= p[3])));
     }
     #[test]
