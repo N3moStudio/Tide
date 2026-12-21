@@ -2,6 +2,10 @@
 
 Tide is a portable Rust desktop companion inspired by the Yadokari clip. It draws a top bar, magnifying dock, Control Center and search box on the primary monitor. Explorer stays running. Tide does not patch other applications, change their title bars, install a service or add a startup entry.
 
+![Tide desktop preview rendered by the Rust UI](docs/desktop.jpg)
+
+[Windows ARM64 builds and test results](https://github.com/N3moStudio/Tide/actions/workflows/arm64.yml) · Choose a successful run and download **Tide-Windows-ARM64** under Artifacts. GitHub requires sign-in for artifact downloads.
+
 ## Start
 
 1. Extract the ARM64 zip and open Tide.exe as a regular user. This preview is unsigned. Windows may show a publisher warning. The source is included in the separate source archive for review and rebuilding.

@@ -37,6 +37,46 @@ jobs:
           Copy-Item README.md,THIRD-PARTY.txt dist
           $hash = (Get-FileHash dist/Tide.exe).Hash.ToLowerInvariant()
           "$hash  Tide.exe" | Set-Content dist/SHA256SUMS.txt
+      - name: Start Tide, sample idle resources and quit
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class TideTest {
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+            public static extern IntPtr FindWindow(string cls, string title);
+            [DllImport("user32.dll")]
+            public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")]
+            public static extern bool PostMessage(IntPtr h, uint id, IntPtr w, IntPtr l);
+          }
+          '@
+          $p = Start-Process -FilePath (Resolve-Path dist/Tide.exe) -PassThru
+          try {
+            for ($i=0; $i -lt 60; $i++) {
+              if ($p.HasExited) { throw "Tide exited on startup" }
+              $bar = [TideTest]::FindWindow('Tide.Glass.Shell.v1','Tide')
+              $dock = [TideTest]::FindWindow('Tide.Glass.Shell.v1','Tide Dock')
+              if ([TideTest]::IsWindowVisible($dock) -and [TideTest]::IsWindowVisible($bar)) { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($i -ge 60) { throw "Missing dock or menu bar" }
+            Start-Sleep -Seconds 3
+            $p.Refresh()
+            $cpu = $p.TotalProcessorTime.TotalSeconds
+            $time = [Diagnostics.Stopwatch]::StartNew()
+            Start-Sleep -Seconds 15
+            $p.Refresh()
+            $pct = 100 * ($p.TotalProcessorTime.TotalSeconds - $cpu) / $time.Elapsed.TotalSeconds
+            $line = 'Runner idle over 15 s. CPU {0:F3}% of one core. Working set {1:F2} MiB. Private commit {2:F2} MiB.' -f $pct, ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB)
+            Write-Output $line
+            $line >> $env:GITHUB_STEP_SUMMARY
+            if (-not [TideTest]::PostMessage($bar,0x0010,0,0)) { throw 'Cannot send WM_CLOSE' }
+            if (-not $p.WaitForExit(8000) -or $p.ExitCode -ne 0) { throw 'Tide did not exit normally' }
+          } finally {
+            if (-not $p.HasExited) { $p.Kill() }
+            $p.Dispose()
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Tide-Windows-ARM64
