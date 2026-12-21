@@ -34,7 +34,12 @@ pub fn bmp(w: i32, h: i32) -> Vec<u8> {
     bytes[26] = 1;
     bytes[28] = 24;
     for (y, row) in bytes[54..].chunks_exact_mut(stride).rev().enumerate() {
-        for (x, pixel) in row[..w as usize * 3].chunks_exact_mut(3).enumerate() {
+        for (x, pixel) in row[..w as usize * 3]
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let [r, g, b] = crate::art::wallpaper(x as f32, y as f32, w as f32, h as f32);
             pixel.copy_from_slice(&[b, g, r]);
         }

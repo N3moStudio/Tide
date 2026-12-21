@@ -17,8 +17,8 @@ fn main() {
         r#"
 1 ICON "tide.ico"
 1 VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,2,0,0
+ PRODUCTVERSION 0,2,0,0
  FILEOS 0x40004L
  FILETYPE 1
 BEGIN
@@ -27,10 +27,10 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "FileDescription", "Tide desktop companion\0"
-   VALUE "FileVersion", "0.1.0\0"
+   VALUE "FileVersion", "0.2.0\0"
    VALUE "OriginalFilename", "Tide.exe\0"
    VALUE "ProductName", "Tide\0"
-   VALUE "ProductVersion", "0.1.0\0"
+   VALUE "ProductVersion", "0.2.0\0"
   END
  END
  BLOCK "VarFileInfo"

@@ -22,7 +22,15 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
     let event = match msg {
         WM_CLOSE => EXIT,
         APPBAR => APPBAR,
-        WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => RELAYOUT,
+        WM_SETTINGCHANGE if matches!(w as u32, SPI_SETWORKAREA | SPI_SETCLIENTAREAANIMATION) => {
+            RELAYOUT
+        }
+        WM_POWERBROADCAST
+            if matches!(w as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMPOWERSTATUSCHANGE) =>
+        {
+            RELAYOUT
+        }
+        WM_TIMECHANGE => RELAYOUT,
         WM_DISPLAYCHANGE | WM_DPICHANGED => RELAYOUT,
         WM_ACTIVATEAPP if w == 0 => DISMISS,
         WM_CAPTURECHANGED => LOST,
@@ -32,7 +40,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
     PostMessageW(h, event, w, l);
     0
 }
-pub unsafe fn create() -> Result<[HWND; 4], String> {
+pub unsafe fn create() -> Result<[HWND; COUNT], String> {
     let class = wide("Tide.Glass.Shell.v1");
     let module = GetModuleHandleW(null());
     TASKBAR.store(
@@ -49,13 +57,28 @@ pub unsafe fn create() -> Result<[HWND; 4], String> {
     if RegisterClassW(&wc) == 0 {
         return Err("Could not register Tide windows.".into());
     }
-    let mut handles = [null_mut(); 4];
-    for (i, name) in ["Tide", "Tide Dock", "Tide Control Center", "Tide Search"]
-        .iter()
-        .enumerate()
+    let mut handles = [null_mut(); COUNT];
+    for (i, name) in [
+        "Tide",
+        "Tide Dock",
+        "Tide Control Center",
+        "Tide Search",
+        "Tide Clock",
+        "Tide Windows",
+        "Tide Switcher",
+    ]
+    .iter()
+    .enumerate()
     {
         handles[i] = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | if matches!(i, DOCK | SIDE | SWITCH) {
+                    WS_EX_NOACTIVATE
+                } else {
+                    0
+                },
             class.as_ptr(),
             wide(name).as_ptr(),
             WS_POPUP,
@@ -138,9 +161,19 @@ impl Surface {
         }
         let Some(s) = slot.as_mut() else { return false };
         let buf = std::slice::from_raw_parts_mut(s.bits, c.pix.data().len());
-        for (dst, src) in buf.chunks_exact_mut(4).zip(c.pix.data().chunks_exact(4)) {
+        for (dst, src) in buf
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(c.pix.data().as_chunks::<4>().0)
+        {
             dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
+        s.move_to(h, p, alpha)
+    }
+    // Reuse the exact same DIB through the whole transition. The compositor
+    // changes placement and opacity without text layout or per-frame raster.
+    pub unsafe fn move_to(&self, h: HWND, p: POINT, alpha: u8) -> bool {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -151,8 +184,8 @@ impl Surface {
             h,
             null_mut(),
             &p,
-            &s.size,
-            s.dc,
+            &self.size,
+            self.dc,
             &POINT::default(),
             0,
             &blend,
@@ -236,17 +269,8 @@ pub unsafe fn reserve(h: HWND, width: i32, height: i32, previous: Option<(i32, i
 pub unsafe fn clock() -> (String, Option<u8>, u32) {
     let mut t = SYSTEMTIME::default();
     GetLocalTime(&mut t);
-    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        .get(t.wDayOfWeek as usize)
-        .unwrap_or(&"");
-    let mon = [
-        "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ]
-    .get(t.wMonth as usize)
-    .unwrap_or(&"");
     let date = format!(
-        "{day} {mon} {}   {}:{:02} {}",
-        t.wDay,
+        "{}:{:02} {}",
         (t.wHour + 11) % 12 + 1,
         t.wMinute,
         if t.wHour < 12 { "AM" } else { "PM" }
@@ -269,25 +293,17 @@ pub unsafe fn leave(h: HWND) {
     };
     TrackMouseEvent(&mut e);
 }
-pub unsafe fn menu(h: HWND, restore: bool, magnify: bool, hide: bool, hotkey: bool) -> i32 {
+pub unsafe fn menu(h: HWND, restore: bool, prefs: Preferences) -> i32 {
     let auto = appbar(h, ABM_GETSTATE) as u32 & ABS_AUTOHIDE != 0;
     let m = CreatePopupMenu();
     if m.is_null() {
         return 0;
     }
     for (id, text) in [
-        (
-            1,
-            if hotkey {
-                "Search\tCtrl+Alt+Space"
-            } else {
-                "Search"
-            },
-        ),
-        (2, "Control Center"),
+        (11, "Show bottom line on desktop"),
+        (12, "Show left line on desktop"),
+        (3, "Live window previews"),
         (0, ""),
-        (3, "Dock magnification"),
-        (4, "Hide dock"),
         (9, "Auto-hide Windows taskbar"),
         (5, "Taskbar settings…"),
         (
@@ -305,7 +321,11 @@ pub unsafe fn menu(h: HWND, restore: bool, magnify: bool, hide: bool, hotkey: bo
     ] {
         let opt = if id == 0 {
             MF_SEPARATOR
-        } else if (id == 3 && magnify) || (id == 4 && hide) || (id == 9 && auto) {
+        } else if (id == 3 && prefs.previews)
+            || (id == 11 && prefs.bottom)
+            || (id == 12 && prefs.left)
+            || (id == 9 && auto)
+        {
             MF_CHECKED
         } else {
             MF_STRING
@@ -319,109 +339,165 @@ pub unsafe fn menu(h: HWND, restore: bool, magnify: bool, hide: bool, hotkey: bo
     DestroyMenu(m);
     choice
 }
-pub type Apps = [HWND; 10];
-unsafe extern "system" fn collect(h: HWND, ptr: isize) -> i32 {
-    if IsWindowVisible(h) == 0
-        || GetWindowTextLengthW(h) == 0
-        || GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
-    {
-        return 1;
+/// The DWM owns the live image. Tide keeps a handle only until the rail
+/// closes, paging changes, or the user turns off previews.
+pub struct Thumbnail(isize);
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmUnregisterThumbnail(self.0);
+        }
     }
-    let mut class = [0u16; 64];
-    let n = GetClassNameW(h, class.as_mut_ptr(), 64);
-    let name = String::from_utf16_lossy(&class[..n as usize]);
-    let slot = if name == "CabinetWClass" {
-        0
-    } else {
+}
+pub unsafe fn thumbnails(host: HWND, switch: &dock::Switcher, scale: f32) -> Vec<Thumbnail> {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let mut list = Vec::new();
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    for (index, x, y, w, h) in switch.previews() {
+        let info = &switch.windows[index];
+        let source = info.id as HWND;
         let mut pid = 0;
-        GetWindowThreadProcessId(h, &mut pid);
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if p.is_null() {
-            return 1;
+        GetWindowThreadProcessId(source, &mut pid);
+        let mut handle = 0;
+        if pid == 0 || pid != info.pid || DwmRegisterThumbnail(host, source, &mut handle) < 0 {
+            continue;
         }
-        let mut path = [0u16; 512];
-        let mut n = 512;
-        let ok = QueryFullProcessImageNameW(p, 0, path.as_mut_ptr(), &mut n);
-        CloseHandle(p);
-        if ok == 0 {
-            return 1;
+        let token = Thumbnail(handle);
+        let mut sz = SIZE::default();
+        if DwmQueryThumbnailSourceSize(handle, &mut sz) < 0 || sz.cx < 1 || sz.cy < 1 {
+            continue;
         }
-        let exe = String::from_utf16_lossy(&path[..n as usize]).to_ascii_lowercase();
-        match exe.rsplit('\\').next().unwrap_or("") {
-            "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe"
-            | "vivaldi.exe" | "zen.exe" => 2,
-            "olk.exe" | "outlook.exe" | "thunderbird.exe" => 3,
-            "photos.exe" | "microsoft.photos.exe" => 4,
-            "spotify.exe" | "microsoft.media.player.exe" | "music.ui.exe" => 5,
-            "windowsterminal.exe" | "powershell.exe" | "pwsh.exe" => 6,
-            "winstore.app.exe" => 7,
-            "systemsettings.exe" => 8,
-            _ => return 1,
+        let ratio = (px(w) as f32 / sz.cx as f32).min(px(h) as f32 / sz.cy as f32);
+        let (width, height) = (
+            (ratio * sz.cx as f32).round() as i32,
+            (ratio * sz.cy as f32).round() as i32,
+        );
+        let left = px(x) + (px(w) - width) / 2;
+        let top = px(y) + (px(h) - height) / 2;
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION,
+            fVisible: 1,
+            rcDestination: RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            ..Default::default()
+        };
+        if DwmUpdateThumbnailProperties(handle, &props) >= 0 {
+            list.push(token);
         }
+    }
+    list
+}
+
+/// Two process-counter reads per measurement. No background sampler.
+pub unsafe fn counters() -> Option<(u64, usize, usize)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
-    let a = &mut *(ptr as *mut Apps);
-    if a[slot].is_null() {
-        a[slot] = h;
+    let process = GetCurrentProcess();
+    let mut ticks = [FILETIME::default(); 4];
+    let mut m = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    if GetProcessTimes(
+        process,
+        &mut ticks[0],
+        &mut ticks[1],
+        &mut ticks[2],
+        &mut ticks[3],
+    ) == 0
+        || K32GetProcessMemoryInfo(
+            process,
+            (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            m.cb,
+        ) == 0
+    {
+        return None;
     }
-    1
+    let total = ticks[2..]
+        .iter()
+        .map(|t| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
+        .sum();
+    Some((total, m.WorkingSetSize, m.PrivateUsage))
 }
-pub unsafe fn running() -> Apps {
-    let mut a = [null_mut(); 10];
-    EnumWindows(Some(collect), &mut a as *mut Apps as isize);
-    a
+
+pub unsafe fn auto_hidden(h: HWND) -> bool {
+    appbar(h, ABM_GETSTATE) as u32 & ABS_AUTOHIDE != 0
 }
-pub unsafe fn activate(index: usize, apps: &Apps) {
-    let h = apps[index];
-    if !h.is_null() && IsWindow(h) != 0 {
-        if IsIconic(h) != 0 {
-            ShowWindowAsync(h, SW_RESTORE);
-        }
-        if SetForegroundWindow(h) != 0 {
-            return;
-        }
+pub unsafe fn set_auto(h: HWND, on: bool) -> bool {
+    let old = appbar(h, ABM_GETSTATE) as u32;
+    let flags = if on {
+        old | ABS_AUTOHIDE
+    } else {
+        old & !ABS_AUTOHIDE
+    };
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: h,
+        lParam: flags as isize,
+        ..Default::default()
+    };
+    SHAppBarMessage(ABM_SETSTATE, &mut data) != 0
+}
+
+// Out-of-context events execute on the thread that installed the watch.
+// Coalesce duplicate notifications into one desktop check after the shell
+// settles. No global mouse hook and no periodic window enumeration.
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+thread_local! {static WATCH_TARGET:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};}
+unsafe extern "system" fn changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let target = WATCH_TARGET.get();
+    if !target.is_null() {
+        SetTimer(target, CHECK_DESKTOP, 100, None);
     }
-    let system = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    match index {
-        0 => open("shell:MyComputerFolder"),
-        2 => {
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = AssocQueryStringW(
-                ASSOCF_IS_PROTOCOL,
-                ASSOCSTR_EXECUTABLE,
-                wide("https").as_ptr(),
-                wide("open").as_ptr(),
-                buf.as_mut_ptr(),
-                &mut len,
+}
+pub struct DesktopWatch(Vec<HWINEVENTHOOK>);
+impl DesktopWatch {
+    pub unsafe fn new(target: HWND) -> Self {
+        WATCH_TARGET.set(target);
+        let mut hooks = Vec::new();
+        for (from, to) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+        ] {
+            let hook = SetWinEventHook(
+                from,
+                to,
+                null_mut(),
+                Some(changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
-            if ok == 0 && len > 1 && len <= 1024 {
-                let path = String::from_utf16_lossy(&buf[..len as usize - 1]);
-                if std::path::Path::new(&path).is_absolute() && launch(&path) {
-                    return;
-                }
-            }
-            open("ms-settings:defaultapps");
-        }
-        3 => open("mailto:"),
-        4 => open("ms-photos:"),
-        5 => {
-            if !launch("mswindowsmusic:") {
-                open("shell:My Music")
+            if !hook.is_null() {
+                hooks.push(hook);
             }
         }
-        6 => {
-            let wt = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-                .join("Microsoft/WindowsApps/wt.exe");
-            if !wt.is_absolute() || !wt.exists() || !launch(&wt.to_string_lossy()) {
-                open(&format!(
-                    r"{system}\System32\WindowsPowerShell\v1.0\powershell.exe"
-                ));
+        Self(hooks)
+    }
+}
+impl Drop for DesktopWatch {
+    fn drop(&mut self) {
+        WATCH_TARGET.set(null_mut());
+        for &hook in &self.0 {
+            unsafe {
+                UnhookWinEvent(hook);
             }
         }
-        7 => open("ms-windows-store://home"),
-        8 => open("ms-settings:"),
-        9 => open("shell:RecycleBinFolder"),
-        _ => {}
     }
 }
 
@@ -454,35 +530,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Two process-counter reads per measurement. No background sampler.
-pub unsafe fn counters() -> Option<(u64, usize, usize)> {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
-    };
-    let process = GetCurrentProcess();
-    let mut ticks = [FILETIME::default(); 4];
-    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
-    m.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    if GetProcessTimes(
-        process,
-        &mut ticks[0],
-        &mut ticks[1],
-        &mut ticks[2],
-        &mut ticks[3],
-    ) == 0
-        || K32GetProcessMemoryInfo(
-            process,
-            (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-            m.cb,
-        ) == 0
-    {
-        return None;
-    }
-    let total = ticks[2..]
-        .iter()
-        .map(|t| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
-        .sum();
-    Some((total, m.WorkingSetSize, m.PrivateUsage))
 }

@@ -1,6 +1,9 @@
 //! All UI mutations happen in the message pump. The app sleeps in GetMessageW
 //! between input, clock changes and desktop notifications.
+mod apps;
+use crate::prefs::Preferences;
 mod native;
+use crate::reveal::{self, Edge, Intent};
 use crate::{
     art::Canvas,
     bar,
@@ -8,8 +11,8 @@ use crate::{
     device, dock, search, wall,
 };
 use native::*;
+use std::time::Instant;
 use std::{
-    mem::size_of,
     ptr::{null, null_mut},
     sync::mpsc::{channel, Receiver, Sender},
 };
@@ -22,23 +25,42 @@ const BAR: usize = 0;
 const DOCK: usize = 1;
 const PANEL: usize = 2;
 const SEARCH: usize = 3;
+const CLOCK: usize = 4;
+const SIDE: usize = 5;
+const SWITCH: usize = 6;
+const COUNT: usize = 7;
 const TIME: usize = 1;
 const FRAME: usize = 2;
 const LAYOUT: usize = 3;
-const APPS: usize = 4;
+const CHECK_DESKTOP: usize = 4;
 const TRACK: usize = 5;
-const FADE: usize = 6;
+const ARM: usize = 6;
 const DRAG: usize = 7;
 const MEASURE: usize = 8;
+const HIDE: usize = 9;
+
+struct Motion {
+    since: Instant,
+    opening: bool,
+    start: f32,
+}
+fn edge(i: usize) -> Option<Edge> {
+    match i {
+        DOCK => Some(Edge::Bottom),
+        SIDE => Some(Edge::Left),
+        _ => None,
+    }
+}
+
 enum Reply {
     Light(Option<u8>),
     Track(Option<(bool, String, String)>),
     Wall(Result<(), String>),
 }
 struct Ui {
-    h: [HWND; 4],
-    buf: [Option<Surface>; 4],
-    xy: [(i32, i32); 4],
+    h: [HWND; COUNT],
+    buf: [Option<Surface>; COUNT],
+    xy: [(i32, i32); COUNT],
     scale: f32,
     w: i32,
     hgt: i32,
@@ -47,38 +69,48 @@ struct Ui {
     overlay: Option<usize>,
     hover: Option<Action>,
     drag: Option<Action>,
-    pointer: Option<f32>,
-    strength: f32,
-    focus_x: Option<f32>,
-    base: Option<tiny_skia::Pixmap>,
-    magnify: bool,
-    hidden: bool,
+    intent: Intent,
+    switch: dock::Switcher,
+    prefs: Preferences,
+    clear: bool,
+    thumbs: Vec<Thumbnail>,
+    bottom: i32,
+    transition: Option<Motion>,
+    progress: f32,
+    // If Tide changed auto-hide, restore it on a normal exit provided
+    // the user has not since changed the same setting in Windows.
+    prior_auto: Option<bool>,
+    blocked: Option<(i32, i32)>,
     full: bool,
     registered: bool,
     reserved: Option<(i32, i32, i32)>,
     hotkey: bool,
-    apps: Apps,
+
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
     wall_busy: bool,
     light_busy: bool,
     media_busy: bool,
-    alpha: u8,
+
     motion: bool,
     sample: Option<(std::time::Instant, u64)>,
+}
+unsafe fn cursor() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    (GetCursorPos(&mut p) != 0).then_some((p.x, p.y))
 }
 impl Ui {
     unsafe fn layout(&mut self) {
         let width = GetSystemMetrics(SM_CXSCREEN).max(1);
         let height = GetSystemMetrics(SM_CYSCREEN).max(1);
         self.scale = (GetDpiForSystem() as f32 / 96.)
-            .min(width as f32 / dock::W as f32)
+            .min(width as f32 / 620.)
             .min(height as f32 / 550.)
             .max(0.25);
         self.w = (width as f32 / self.scale).round() as i32;
         self.hgt = (height as f32 / self.scale).round() as i32;
         let y = if self.registered {
-            let bh = self.phys(bar::H);
+            let bh = self.phys(bar::H + 12);
             let top = reserve(self.h[BAR], width, bh, self.reserved);
             self.reserved = Some((width, bh, top));
             top
@@ -93,20 +125,26 @@ impl Ui {
                 height
             };
         let top = self.logical(y);
+        self.bottom = self.logical(bottom).min(self.hgt);
         self.xy = [
-            (0, top),
-            ((self.w - dock::W) / 2, self.logical(bottom) - dock::H - 3),
-            (self.w - controls::W - 8, top + 36),
+            (8, top + 8),
+            Edge::Bottom.at(self.w, self.bottom, Edge::Bottom.grip()),
+            (self.w - controls::W - 6, top + bar::H + 6),
             (
                 (self.w - search::W) / 2,
-                ((self.hgt - search::H) / 3).max(top + 34),
+                ((self.hgt - search::H) / 3).max(top + bar::H + 6),
             ),
+            (self.w - bar::RIGHT - 8, top + 8),
+            Edge::Left.at(self.w, self.bottom, Edge::Left.grip()),
+            (0, 0),
         ];
-        self.base = None;
         self.dismiss();
         self.refresh();
-        self.paint(BAR);
-        self.paint(DOCK);
+        self.full = apps::fullscreen();
+        self.clear = apps::desktop_clear();
+        for i in [BAR, CLOCK, DOCK, SIDE] {
+            self.paint(i);
+        }
         self.visibility();
     }
     fn phys(&self, v: i32) -> i32 {
@@ -116,19 +154,45 @@ impl Ui {
         (v as f32 / self.scale).floor() as i32
     }
     unsafe fn visibility(&self) {
-        for i in [BAR, DOCK] {
-            ShowWindow(
-                self.h[i],
-                if self.full || (i == DOCK && self.hidden) {
-                    SW_HIDE
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
-            );
+        for i in [BAR, CLOCK, DOCK, SIDE] {
+            let hidden = self.full || (edge(i).is_some() && edge(i) == self.intent.shown);
+            let want = !hidden;
+            if (IsWindowVisible(self.h[i]) != 0) != want {
+                // A launcher can supply a hidden STARTUPINFO show state.
+                // Establish our explicit visibility without taking focus.
+                let visibility = if want { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                SetWindowPos(
+                    self.h[i],
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | visibility,
+                );
+            }
+        }
+    }
+    unsafe fn set_fullscreen(&mut self, full: bool) {
+        if self.full != full {
+            self.full = full;
+            if full {
+                self.dismiss();
+            }
+            self.visibility();
+        }
+    }
+    unsafe fn check_desktop(&mut self) {
+        let full = apps::fullscreen();
+        let clear = !full && apps::desktop_clear();
+        if self.clear != clear || self.full != full {
+            self.clear = clear;
+            self.set_fullscreen(full);
+            self.paint(DOCK);
+            self.paint(SIDE);
         }
     }
     unsafe fn refresh(&mut self) {
-        self.apps = running();
         let mut enabled = 1i32;
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -140,73 +204,116 @@ impl Ui {
         self.motion =
             enabled != 0 && !(GetSystemPowerStatus(&mut b) != 0 && b.SystemStatusFlag == 1);
     }
-    unsafe fn paint(&mut self, i: usize) {
-        let (w, h) = [
-            (self.w, bar::H),
-            (dock::W, dock::H),
-            (controls::W, controls::H),
-            (search::W, search::H),
-        ][i];
+    fn place(&self, i: usize) -> (POINT, u8) {
         let (x, y) = self.xy[i];
-        let mut c = Canvas::new(w, h, self.scale, x, y, self.w, self.hgt);
-        match i {
-            BAR => {
-                let (date, power, delay) = clock();
-                bar::draw(&mut c, w, &date, power);
-                SetTimer(self.h[BAR], TIME, delay, None);
-            }
-            DOCK => {
-                if let Some(b) = &self.base {
-                    c.pix.data_mut().copy_from_slice(b.data());
-                } else {
-                    dock::base(&mut c);
-                    self.base = Some(c.pix.clone());
-                }
-                dock::draw(
-                    &mut c,
-                    self.focus_x,
-                    self.strength,
-                    &self.apps.map(|v| !v.is_null()),
-                );
-            }
-            PANEL => controls::draw(&mut c, &self.state, self.hover),
-            _ => self.search.draw(&mut c),
-        }
-        let p = POINT {
+        let mut p = POINT {
             x: self.phys(x),
             y: self.phys(y),
         };
-        if !Surface::present(
-            &mut self.buf[i],
-            self.h[i],
-            &c,
-            p,
-            if i >= PANEL { self.alpha } else { 255 },
-        ) {
+        if self.overlay != Some(i) {
+            return (p, 255);
+        }
+        let remaining = 1. - self.progress;
+        let travel = |distance: f32| (distance * remaining * self.scale).round() as i32;
+        match i {
+            SWITCH if self.intent.shown == Some(Edge::Left) => p.x -= travel(18.),
+            SWITCH => p.y += travel(20.),
+            _ => p.y -= travel(12.),
+        }
+        (p, (255. * self.progress).round().clamp(1., 255.) as u8)
+    }
+    unsafe fn paint(&mut self, i: usize) {
+        let (w, h) = match i {
+            BAR => (bar::LEFT, bar::H),
+            CLOCK => (bar::RIGHT, bar::H),
+            PANEL => (controls::W, controls::H),
+            SEARCH => (search::W, search::H),
+            SWITCH => self.switch.size(),
+            _ => edge(i).unwrap().grip(),
+        };
+        let (x, y) = self.xy[i];
+        let mut c = Canvas::new(w, h, self.scale, x, y, self.w, self.hgt);
+        match i {
+            BAR => bar::left(&mut c),
+            CLOCK => {
+                let (time, power, delay) = clock();
+                bar::right(&mut c, &time, power);
+                SetTimer(self.h[BAR], TIME, delay, None);
+            }
+            DOCK | SIDE => bar::grip(
+                &mut c,
+                i == SIDE,
+                self.prefs.line(edge(i).unwrap(), self.clear, self.full),
+            ),
+            SWITCH => self.switch.draw(&mut c),
+            PANEL => controls::draw(&mut c, &self.state, self.hover),
+            _ => self.search.draw(&mut c),
+        }
+        let (pos, alpha) = self.place(i);
+        if !Surface::present(&mut self.buf[i], self.h[i], &c, pos, alpha) {
             PostMessageW(self.h[BAR], EXIT, 1, 0);
         }
     }
+    unsafe fn sync_previews(&mut self) {
+        self.thumbs.clear();
+        if self.prefs.previews && self.intent.shown == Some(Edge::Left) && self.transition.is_none()
+        {
+            self.thumbs = thumbnails(self.h[SWITCH], &self.switch, self.scale);
+        }
+    }
     unsafe fn dismiss(&mut self) {
+        for timer in [FRAME, ARM, HIDE, DRAG, TRACK] {
+            KillTimer(self.h[BAR], timer);
+        }
+        self.transition = None;
+        self.intent = Intent::default();
         if let Some(i) = self.overlay.take() {
             self.drag = None;
             self.hover = None;
             if GetCapture() == self.h[i] {
                 ReleaseCapture();
             }
-            KillTimer(self.h[BAR], FADE);
-            KillTimer(self.h[BAR], DRAG);
+            self.thumbs.clear();
             ShowWindow(self.h[i], SW_HIDE);
             self.buf[i] = None;
+            if i == SWITCH {
+                self.switch = dock::Switcher::default();
+                // When a surface vanishes beneath the pointer, Win32 can
+                // synthesize WM_MOUSEMOVE on the newly exposed grip.
+                self.blocked = cursor();
+                self.visibility();
+            }
+        }
+    }
+    unsafe fn open_surface(&mut self, i: usize) {
+        self.overlay = Some(i);
+        self.progress = if self.motion { 0.08 } else { 1. };
+        self.paint(i);
+        if i == SWITCH {
+            self.visibility();
+            ShowWindow(self.h[i], SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(self.h[i], SW_SHOW);
+            SetForegroundWindow(self.h[i]);
+            SetFocus(self.h[i]);
+        }
+        if self.motion {
+            self.transition = Some(Motion {
+                opening: true,
+                since: Instant::now(),
+                start: self.progress,
+            });
+            SetTimer(self.h[BAR], FRAME, 15, None);
+        } else {
+            self.sync_previews();
         }
     }
     unsafe fn toggle(&mut self, i: usize) {
         let same = self.overlay == Some(i);
         self.dismiss();
-        if same {
+        if same || self.full {
             return;
         }
-        self.overlay = Some(i);
-        self.alpha = if self.motion { 145 } else { 255 };
         if i == SEARCH {
             self.search.reset();
         } else {
@@ -214,12 +321,99 @@ impl Ui {
             self.light(None);
             self.track();
         }
-        self.paint(i);
-        ShowWindow(self.h[i], SW_SHOW);
-        SetForegroundWindow(self.h[i]);
-        SetFocus(self.h[i]);
-        if self.alpha < 255 {
-            SetTimer(self.h[BAR], FADE, 16, None);
+        self.open_surface(i);
+    }
+    unsafe fn reveal(&mut self, e: Edge) {
+        if !self.full && apps::fullscreen() {
+            self.set_fullscreen(true);
+            return;
+        }
+        if self.full || self.intent.shown == Some(e) {
+            return;
+        }
+        self.dismiss();
+        self.intent.show(e);
+        self.switch = dock::Switcher::new(apps::collect(), e == Edge::Left, self.w, self.bottom);
+        self.xy[SWITCH] = e.at(self.w, self.bottom, self.switch.size());
+        self.open_surface(SWITCH);
+        // The cursor may have moved off while preparing the first frame.
+        // This single check also bridges the gap between grip and panel.
+        SetTimer(self.h[BAR], HIDE, reveal::GRACE, None);
+        leave(self.h[SWITCH]);
+    }
+    unsafe fn move_on_switch(&mut self, x: i32, y: i32) {
+        if self.overlay != Some(SWITCH) {
+            return;
+        }
+        KillTimer(self.h[BAR], HIDE);
+        leave(self.h[SWITCH]);
+        if self.transition.as_ref().is_some_and(|a| !a.opening) {
+            self.transition = Some(Motion {
+                opening: true,
+                since: Instant::now(),
+                start: self.progress,
+            });
+        }
+        if self.switch.hover(x, y) {
+            self.paint(SWITCH);
+        }
+    }
+    unsafe fn hide_switch(&mut self) {
+        if self.overlay != Some(SWITCH) {
+            return;
+        }
+        if self.pointer_window() == Some(SWITCH) {
+            leave(self.h[SWITCH]);
+            return;
+        }
+        if !self.motion {
+            self.dismiss();
+            return;
+        }
+        self.thumbs.clear();
+        self.transition = Some(Motion {
+            opening: false,
+            since: Instant::now(),
+            start: self.progress,
+        });
+        SetTimer(self.h[BAR], FRAME, 15, None);
+    }
+    unsafe fn pointer_window(&self) -> Option<usize> {
+        let (x, y) = cursor()?;
+        let h = WindowFromPoint(POINT { x, y });
+        self.h.iter().position(|&v| v == h)
+    }
+    unsafe fn animate(&mut self) {
+        let (Some(i), Some(t)) = (self.overlay, self.transition.as_ref()) else {
+            KillTimer(self.h[BAR], FRAME);
+            return;
+        };
+        let ms = t.since.elapsed().as_millis().min(1000) as u32;
+        let opening = t.opening;
+        let f = reveal::eased(ms, opening);
+        self.progress = if opening {
+            t.start + (1. - t.start) * f
+        } else {
+            t.start * f
+        };
+        let (p, alpha) = self.place(i);
+        if let Some(b) = &self.buf[i] {
+            b.move_to(self.h[i], p, alpha);
+        }
+        if ms
+            >= if opening {
+                reveal::ENTER
+            } else {
+                reveal::EXIT_MS
+            }
+        {
+            KillTimer(self.h[BAR], FRAME);
+            self.transition = None;
+            if !opening {
+                self.dismiss();
+            } else if i == SWITCH {
+                self.sync_previews();
+            }
         }
     }
     unsafe fn volume(&mut self) {
@@ -299,39 +493,36 @@ impl Ui {
         self.dismiss();
         let restore = wall::can_restore();
         let explanation = concat!(
-            "Apply the blue Tide wallpaper to all displays? ",
+            "Apply the Tide sunset wallpaper to all displays? ",
             "Tide saves your current picture path for Restore. ",
             "The wallpaper stays in place after you quit."
         );
-        let about = concat!(
-            "Tide 0.1   ·   Native Rust for Windows 11\n\n",
-            "Click the sliders in the top bar for Control Center. Right-click the bar or dock ",
-            "for this menu. Esc closes panels.\n\n",
-            "For the closest match, apply Tide wallpaper and enable taskbar auto-hide. ",
-            "Use the same menu to undo both changes before quitting."
-        );
-        match menu(self.h[BAR], restore, self.magnify, self.hidden, self.hotkey) {
-            1 => self.toggle(SEARCH),
-            2 => self.toggle(PANEL),
-            3 => {
-                self.magnify = !self.magnify;
-                self.pointer = None;
-                self.animate();
-            }
-            4 => {
-                self.hidden = !self.hidden;
-                self.visibility();
+        let about = format!(
+            "Tide 0.2   ·   Native Rust for Windows 11\n\nLeft line for windows, bottom line for apps. Select a counted app to choose its window below. Click the clock for controls. {}\n\nAuto-hide resets when you quit normally. Restore the wallpaper from the Tide menu.",
+            if self.hotkey {"Ctrl+Alt+Space opens search."}else{"Use the magnifying glass to search."});
+        match menu(self.h[BAR], restore, self.prefs) {
+            choice @ (3 | 11 | 12) => {
+                match choice {
+                    11 => self.prefs.bottom = !self.prefs.bottom,
+                    12 => self.prefs.left = !self.prefs.left,
+                    _ => self.prefs.previews = !self.prefs.previews,
+                }
+                self.paint(DOCK);
+                self.paint(SIDE);
+                if self.prefs.save().is_err() {
+                    tell("Your choice applies for this session. Tide could not save it in Local AppData.")
+                }
             }
             5 => open("ms-settings:taskbar"),
             9 => {
-                let old = appbar(self.h[BAR], ABM_GETSTATE) as u32;
-                let mut data = APPBARDATA {
-                    cbSize: size_of::<APPBARDATA>() as u32,
-                    hWnd: self.h[BAR],
-                    lParam: (old ^ ABS_AUTOHIDE) as isize,
-                    ..Default::default()
-                };
-                if SHAppBarMessage(ABM_SETSTATE, &mut data) == 0 {
+                let old = auto_hidden(self.h[BAR]);
+                if set_auto(self.h[BAR], !old) {
+                    if self.prior_auto == Some(!old) {
+                        self.prior_auto = None;
+                    } else {
+                        self.prior_auto = Some(old);
+                    }
+                } else {
                     open("ms-settings:taskbar");
                 }
                 SetTimer(self.h[BAR], LAYOUT, 500, None);
@@ -380,7 +571,7 @@ impl Ui {
                     tell("Windows process counters unavailable.")
                 }
             }
-            7 => tell(about),
+            7 => tell(&about),
             8 => {
                 PostMessageW(self.h[BAR], EXIT, 0, 0);
             }
@@ -393,12 +584,19 @@ impl Ui {
             Bluetooth => "ms-settings:bluetooth",
             Wifi => "ms-settings:network-wifi",
             Display | Brightness(_) => "ms-settings:display",
-            Project => "ms-settings:display-advanced",
+            Close => {
+                self.dismiss();
+                return;
+            }
+            Search => {
+                self.toggle(SEARCH);
+                return;
+            }
+            Sound => "ms-settings:sound",
             Night => "ms-settings:nightlight",
             Settings => "ms-settings:",
             Focus => "ms-settings:quiethours",
-            Screenshot => "ms-screenclip:",
-            Power => "ms-settings:powersleep",
+
             Volume(v) => {
                 if device::set_volume(v) {
                     self.volume();
@@ -430,32 +628,24 @@ impl Ui {
     }
     unsafe fn click(&mut self, i: usize, x: i32, y: i32) {
         match i {
-            BAR => match bar::hit(x, self.w) {
-                bar::Item::Menu | bar::Item::View => self.menu(),
-                bar::Item::Search => self.toggle(SEARCH),
-                bar::Item::Controls => self.toggle(PANEL),
-                item => {
+            BAR if bar::search_hit(x) => self.toggle(SEARCH),
+            BAR => self.menu(),
+            CLOCK => self.toggle(PANEL),
+            DOCK | SIDE => self.reveal(edge(i).unwrap()),
+            SWITCH if self.overlay == Some(SWITCH) => match self.switch.click(x, y) {
+                dock::Outcome::None => {}
+                dock::Outcome::Close => self.dismiss(),
+                dock::Outcome::Redraw => {
+                    self.paint(SWITCH);
+                    self.sync_previews();
+                }
+                dock::Outcome::Activate(k) => {
+                    let snapshot = std::mem::take(&mut self.switch);
                     self.dismiss();
-                    open(match item {
-                        bar::Item::Battery => "ms-settings:powersleep",
-                        bar::Item::Files => "shell:MyComputerFolder",
-                        _ => "ms-settings:dateandtime",
-                    });
+                    // A window may have exited. Never launch a duplicate.
+                    apps::activate(&snapshot.windows[k]);
                 }
             },
-            DOCK => {
-                if let Some(k) =
-                    dock::hit_hover(x, y, self.focus_x, self.strength).or_else(|| dock::hit(x, y))
-                {
-                    if k == 1 {
-                        self.toggle(SEARCH);
-                    } else {
-                        self.dismiss();
-                        self.apps = running();
-                        activate(k, &self.apps);
-                    }
-                }
-            }
             PANEL => {
                 if let Some(a) = controls::hit(x, y) {
                     if matches!(a, Action::Volume(_))
@@ -489,37 +679,14 @@ impl Ui {
         }
     }
     fn drag_to(&mut self, x: i32) {
-        let y = match self.drag {
-            Some(Action::Volume(_)) => 373,
-            Some(Action::Brightness(_)) => 311,
+        let Some(action) = self.drag else { return };
+        let a = controls::drag(action, x);
+        match a {
+            Action::Volume(v) => self.state.volume = v,
+            Action::Brightness(v) => self.state.brightness = v,
             _ => return,
-        };
-        if let Some(a) = controls::hit(x.clamp(26, 273), y) {
-            match a {
-                Action::Volume(v) => self.state.volume = v,
-                Action::Brightness(v) => self.state.brightness = v,
-                _ => return,
-            }
-            self.drag = Some(a);
         }
-    }
-    unsafe fn animate(&mut self) {
-        let goal = if self.pointer.is_some() && self.magnify {
-            1.0
-        } else {
-            0.0
-        };
-        self.strength += (goal - self.strength).clamp(-0.2, 0.2);
-        if !self.motion || (self.strength - goal).abs() < 0.01 {
-            self.strength = goal;
-        }
-        if self.pointer.is_some() || self.strength == 0. {
-            self.focus_x = self.pointer;
-        }
-        self.paint(DOCK);
-        if self.strength == goal {
-            KillTimer(self.h[BAR], FRAME);
-        }
+        self.drag = Some(a);
     }
     unsafe fn timer(&mut self, id: usize) {
         let h = self.h[BAR];
@@ -537,44 +704,29 @@ impl Ui {
                     tell(&format!("Tide over {elapsed:.1} seconds\n\nCPU   {cpu:.2}% of one logical core\nWorking set   {:.1} MiB\nPrivate commit   {:.1} MiB\n\nExcludes Windows Desktop Window Manager and other processes.",mb(ws),mb(private)));
                 }
             }
-            TIME => self.paint(BAR),
+            TIME => self.paint(CLOCK),
             FRAME => self.animate(),
             LAYOUT => self.layout(),
-            APPS => {
-                let old = self.apps;
-                self.refresh();
-                if self.apps != old {
-                    self.paint(DOCK);
+            CHECK_DESKTOP => self.check_desktop(),
+            ARM => {
+                let under = self.pointer_window().and_then(edge);
+                if let Some(e) = self.intent.confirm(under) {
+                    self.reveal(e);
                 }
             }
-            TRACK => {
-                if self.overlay == Some(PANEL) {
-                    self.track();
-                }
-            }
-            FADE => {
-                if let Some(i) = self.overlay {
-                    self.alpha = self.alpha.saturating_add(30);
-                    self.paint(i);
-                    if self.alpha < 255 {
-                        SetTimer(h, FADE, 16, None);
-                    }
-                }
-            }
-            DRAG => {
-                if self.drag.is_some() {
-                    self.paint(PANEL);
-                }
-            }
+            HIDE => self.hide_switch(),
+            TRACK if self.overlay == Some(PANEL) => self.track(),
+            DRAG if self.drag.is_some() => self.paint(PANEL),
             _ => {}
         }
     }
     unsafe fn pump(&mut self) {
         let bar = self.h[BAR];
+        let _watch = DesktopWatch::new(bar);
         let shell = RegisterWindowMessageW(wide("SHELLHOOK").as_ptr());
         RegisterShellHookWindow(bar);
         let mut msg = MSG::default();
-        let mut pending_frame = false;
+
         let mut pending_drag = false;
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let msgid = msg.message;
@@ -620,10 +772,9 @@ impl Ui {
                 UPDATE => self.receive(),
                 APPBAR => match w as u32 {
                     ABN_FULLSCREENAPP => {
-                        self.full = l != 0;
-                        self.visibility();
-                        if self.full {
-                            self.dismiss();
+                        self.set_fullscreen(l != 0);
+                        if l == 0 {
+                            self.check_desktop();
                         }
                     }
                     ABN_POSCHANGED => {
@@ -633,15 +784,12 @@ impl Ui {
                 },
                 WM_HOTKEY => self.toggle(SEARCH),
                 WM_TIMER => {
-                    if w == FRAME {
-                        pending_frame = false;
-                    }
                     if w == DRAG {
                         pending_drag = false;
                     }
                     self.timer(w);
                 }
-                WM_LBUTTONDOWN => {
+                WM_LBUTTONDOWN if !self.full && IsWindowVisible(msg.hwnd) != 0 => {
                     pending_drag = false;
                     self.click(i, x, y);
                 }
@@ -649,22 +797,30 @@ impl Ui {
                 WM_CLOSE => {
                     PostMessageW(bar, EXIT, 0, 0);
                 }
-                WM_MOUSEMOVE if i == DOCK => {
-                    if self.pointer.is_none() {
+                WM_MOUSEMOVE if matches!(i, DOCK | SIDE) && !self.full => {
+                    if self.blocked.is_some() && self.blocked == cursor() {
+                        continue;
+                    }
+                    self.blocked = None;
+                    if matches!(self.overlay, None | Some(SWITCH))
+                        && self.intent.arm(edge(i).unwrap())
+                    {
                         leave(msg.hwnd);
-                    }
-                    self.pointer = Some(x as f32);
-                    if !pending_frame {
-                        SetTimer(bar, FRAME, 16, None);
-                        pending_frame = true;
+                        SetTimer(bar, ARM, reveal::DWELL, None);
                     }
                 }
-                LEAVE if i == DOCK => {
-                    self.pointer = None;
-                    SetTimer(bar, FRAME, 16, None);
-                    pending_frame = true;
+                LEAVE if matches!(i, DOCK | SIDE) => self.intent.leave(edge(i).unwrap()),
+                WM_MOUSEMOVE if i == SWITCH => self.move_on_switch(x, y),
+                LEAVE if i == SWITCH && self.overlay == Some(SWITCH) => {
+                    SetTimer(bar, HIDE, reveal::GRACE, None);
                 }
-                WM_MOUSEMOVE if i == PANEL => {
+                WM_MOUSEWHEEL if self.overlay == Some(SWITCH) => {
+                    if self.switch.page(if (w >> 16) as i16 > 0 { -1 } else { 1 }) {
+                        self.paint(SWITCH);
+                        self.sync_previews();
+                    }
+                }
+                WM_MOUSEMOVE if i == PANEL && self.overlay == Some(PANEL) => {
                     if self.drag.is_some() {
                         self.drag_to(x);
                         if !pending_drag {
@@ -725,10 +881,10 @@ impl Ui {
                 }
                 n if n != 0 && n == shell => {
                     if matches!(
-                        w as u32,
-                        HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED
+                        w as u32 & 0x7fff,
+                        HSHELL_WINDOWACTIVATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWCREATED
                     ) {
-                        SetTimer(bar, APPS, 180, None);
+                        SetTimer(bar, CHECK_DESKTOP, 120, None);
                     }
                 }
                 _ => {
@@ -737,7 +893,13 @@ impl Ui {
                 }
             }
         }
+        self.dismiss();
         DeregisterShellHookWindow(bar);
+        if let Some(prior) = self.prior_auto {
+            if auto_hidden(bar) != prior {
+                set_auto(bar, prior);
+            }
+        }
     }
 }
 unsafe fn start() -> Result<(), String> {
@@ -746,7 +908,7 @@ unsafe fn start() -> Result<(), String> {
     let mut app = Ui {
         h,
         buf: Default::default(),
-        xy: [(0, 0); 4],
+        xy: [(0, 0); COUNT],
         scale: 1.,
         w: 1,
         hgt: 1,
@@ -755,12 +917,16 @@ unsafe fn start() -> Result<(), String> {
         overlay: None,
         hover: None,
         drag: None,
-        pointer: None,
-        strength: 0.,
-        focus_x: None,
-        base: None,
-        magnify: true,
-        hidden: false,
+        intent: Intent::default(),
+        switch: dock::Switcher::default(),
+        thumbs: Vec::new(),
+        prefs: Preferences::load(),
+        clear: false,
+        bottom: 1,
+        prior_auto: None,
+        transition: None,
+        progress: 1.,
+        blocked: cursor(),
         full: false,
         reserved: None,
         registered: appbar(h[BAR], ABM_NEW) != 0,
@@ -770,13 +936,13 @@ unsafe fn start() -> Result<(), String> {
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             VK_SPACE as u32,
         ) != 0,
-        apps: [null_mut(); 10],
+
         tx,
         rx,
         wall_busy: false,
         light_busy: false,
         media_busy: false,
-        alpha: 255,
+
         motion: true,
         sample: None,
     };
@@ -802,7 +968,7 @@ pub fn run() {
             return;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            tell("Tide is already running. Right-click its dock for options.");
+            tell("Tide is already running. Click its upper-left menu for options.");
             CloseHandle(lock);
             return;
         }

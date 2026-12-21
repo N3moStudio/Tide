@@ -1,22 +1,34 @@
-//! Control Center geometry and rendering. Coordinates are logical, relative to the panel.
+//! Quick settings. Drawing and hit testing share the same logical positions.
 use crate::art::Canvas;
-use tiny_skia::{FillRule, Paint, PathBuilder, Transform};
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
+use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Stroke, Transform};
 
-pub const W: i32 = 328;
-pub const H: i32 = 398;
+pub const W: i32 = 332;
+pub const H: i32 = 388;
 const WHITE: u32 = 0xffff_ffff;
-const BLUE: u32 = 0x1576_eaff;
-const LEFT: i32 = 26;
-const RIGHT: i32 = 273;
-const DISPLAY: i32 = 276;
-const SOUND: i32 = 338;
-const DISCS: [(i32, i32, Action); 6] = [
-    (43, 170, Action::Night),
-    (124, 170, Action::Display),
-    (205, 170, Action::Project),
-    (286, 170, Action::Settings),
-    (43, 238, Action::Screenshot),
-    (124, 238, Action::Power),
+const SOFT: u32 = 0xf5f7_ffe0;
+const LEFT: i32 = 72;
+const RIGHT: i32 = 247;
+const SOUND: i32 = 174;
+const DISPLAY: i32 = 223;
+const OUTPUT: i32 = 270;
+const MEDIA: i32 = 338;
+const TITLE_W: f32 = 108.;
+const TOOLS: [(i32, Action); 3] = [
+    (201, Action::Settings),
+    (245, Action::Search),
+    (289, Action::Close),
+];
+const TILES: [(i32, Action, &str); 4] = [
+    (59, Action::Wifi, "Wi-Fi"),
+    (130, Action::Bluetooth, "Bluetooth"),
+    (201, Action::Focus, "Focus"),
+    (272, Action::Night, "Night light"),
+];
+const PLAYER: [(i32, Action); 3] = [
+    (205, Action::Prev),
+    (247, Action::Play),
+    (289, Action::Next),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,18 +36,18 @@ pub enum Action {
     Bluetooth,
     Wifi,
     Display,
-    Project,
     Focus,
     Night,
     Settings,
+    Search,
+    Close,
     Play,
     Next,
     Prev,
     Mute,
     Volume(u8),
     Brightness(u8),
-    Power,
-    Screenshot,
+    Sound,
 }
 
 #[derive(Default)]
@@ -49,15 +61,15 @@ pub struct State {
     pub brightness_available: bool,
 }
 
-fn inside(x: i32, y: i32, left: i32, top: i32, w: i32, h: i32, radius: i32) -> bool {
-    let dx = x - x.clamp(left + radius, left + w - radius);
-    let dy = y - y.clamp(top + radius, top + h - radius);
-    dx * dx + dy * dy <= radius * radius
-}
-
-fn percent(x: i32) -> u8 {
+/// Apply the captured slider's own axis, even if the pointer has left the panel.
+pub fn drag(a: Action, x: i32) -> Action {
     let len = RIGHT - LEFT;
-    (((x.clamp(LEFT, RIGHT) - LEFT) * 100 + len / 2) / len) as u8
+    let percent = (((x.clamp(LEFT, RIGHT) - LEFT) * 100 + len / 2) / len) as u8;
+    match a {
+        Action::Volume(_) => Action::Volume(percent),
+        Action::Brightness(_) => Action::Brightness(percent),
+        _ => a,
+    }
 }
 
 pub fn hit(x: i32, y: i32) -> Option<Action> {
@@ -65,38 +77,36 @@ pub fn hit(x: i32, y: i32) -> Option<Action> {
     if !(0..W).contains(&x) || !(0..H).contains(&y) {
         return None;
     }
-    for (top, action) in [(6, Bluetooth), (72, Wifi)] {
-        if inside(x, y, 6, top, 153, 58, 29) {
-            return Some(action);
+    if (20..60).contains(&y) {
+        return TOOLS
+            .into_iter()
+            .find(|(cx, _)| (x - cx).abs() < 21)
+            .map(|(_, a)| a);
+    }
+    if (66..140).contains(&y) {
+        return TILES
+            .into_iter()
+            .find(|(cx, _, _)| (x - cx).abs() < 33)
+            .map(|(_, a, _)| a);
+    }
+    for (cy, button, slider) in [(SOUND, Mute, Volume(0)), (DISPLAY, Display, Brightness(0))] {
+        let dx = x - x.clamp(46, 286);
+        if dx * dx + (y - cy).pow(2) <= 400 {
+            return match x {
+                ..=60 => Some(button),
+                61..=257 => Some(drag(slider, x)),
+                _ => None,
+            };
         }
     }
-    if inside(x, y, 167, 6, 155, 124, 30) {
-        return Some(match (x, y) {
-            (_, ..=83) => Play,
-            (..=221, _) => Prev,
-            (268.., _) => Next,
-            _ => Play,
-        });
+    if (26..306).contains(&x) && (y - OUTPUT).abs() <= 20 {
+        return Some(Sound);
     }
-    for (cx, cy, action) in DISCS {
-        if (x - cx).pow(2) + (y - cy).pow(2) <= 30 * 30 {
-            return Some(action);
-        }
-    }
-    if inside(x, y, 169, 208, 153, 60, 30) {
-        return Some(Focus);
-    }
-    for (top, is_sound) in [(DISPLAY, false), (SOUND, true)] {
-        if inside(x, y, 6, top, 316, 54, 26) {
-            if x >= 282 {
-                return Some(if is_sound { Mute } else { Display });
-            }
-            return Some(if is_sound {
-                Volume(percent(x))
-            } else {
-                Brightness(percent(x))
-            });
-        }
+    if (y - MEDIA).abs() <= 21 {
+        return PLAYER
+            .into_iter()
+            .find(|(cx, _)| (cx - 21..cx + 21).contains(&x))
+            .map(|(_, a)| a);
     }
     None
 }
@@ -104,169 +114,203 @@ pub fn hit(x: i32, y: i32) -> Option<Action> {
 fn dot(c: &mut Canvas, x: f32, y: f32, r: f32, col: u32) {
     c.rect(x - r, y - r, 2. * r, 2. * r, r, col);
 }
-fn path(c: &mut Canvas, x: f32, y: f32, pts: &[(f32, f32)], width: f32, col: u32) {
-    for p in pts.windows(2) {
-        c.line(x + p[0].0, y + p[0].1, x + p[1].0, y + p[1].1, width, col);
-    }
-}
-fn arc(c: &mut Canvas, x: f32, y: f32, r: f32, start: f32, end: f32, width: f32, col: u32) {
-    let mut p = (x + r * start.cos(), y + r * start.sin());
-    let n = ((end - start) * r * 0.4).ceil().max(3.) as i32;
-    for i in 1..=n {
-        let a = start + (end - start) * i as f32 / n as f32;
-        let q = (x + r * a.cos(), y + r * a.sin());
-        c.line(p.0, p.1, q.0, q.1, width, col);
-        p = q;
-    }
-}
-fn sun(c: &mut Canvas, x: f32, y: f32, k: f32) {
-    dot(c, x, y, k * 5., WHITE);
-    for i in 0..8 {
-        let a = std::f32::consts::FRAC_PI_4 * i as f32;
-        let (s, t) = a.sin_cos();
-        c.line(
-            x + k * s * 8.,
-            y + k * t * 8.,
-            x + k * s * 11.,
-            y + k * t * 11.,
-            1.9,
-            WHITE,
+fn stroke(c: &mut Canvas, b: PathBuilder, col: u32) {
+    if let Some(path) = b.finish() {
+        let [r, g, b, a] = col.to_be_bytes();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(r, g, b, a);
+        let style = Stroke {
+            width: 1.4,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        c.pix.stroke_path(
+            &path,
+            &paint,
+            &style,
+            Transform::from_scale(c.scale, c.scale),
+            None,
         );
     }
 }
-fn icon(c: &mut Canvas, x: f32, y: f32, a: Action) {
-    use std::f32::consts::{PI, TAU};
+fn path(c: &mut Canvas, x: f32, y: f32, pts: &[(f32, f32)], col: u32) {
+    let mut b = PathBuilder::new();
+    b.move_to(x + pts[0].0, y + pts[0].1);
+    for &(u, v) in &pts[1..] {
+        b.line_to(x + u, y + v);
+    }
+    stroke(c, b, col);
+}
+fn arc(c: &mut Canvas, x: f32, y: f32, r: f32, start: f32, end: f32, col: u32) {
+    let mut b = PathBuilder::new();
+    b.move_to(x + r * start.cos(), y + r * start.sin());
+    let n = ((end - start) * r * 0.55).ceil().max(4.) as i32;
+    for i in 1..=n {
+        let a = start + (end - start) * i as f32 / n as f32;
+        b.line_to(x + r * a.cos(), y + r * a.sin());
+    }
+    stroke(c, b, col);
+}
+fn symbol(c: &mut Canvas, x: f32, y: f32, a: Action, col: u32) {
     use Action::*;
     match a {
+        Wifi => {
+            for r in [4., 7.5, 11.] {
+                arc(c, x, y + 5., r, PI + 0.75, TAU - 0.75, col);
+            }
+            dot(c, x, y + 5., 1., col);
+        }
         Bluetooth => path(
             c,
             x,
             y,
             &[
-                (-6., -6.),
-                (5., 5.),
-                (0., 10.),
-                (0., -10.),
-                (5., -5.),
-                (-6., 6.),
+                (-4.5, -4.5),
+                (4., 4.),
+                (0., 8.),
+                (0., -8.),
+                (4., -4.),
+                (-4.5, 4.5),
             ],
-            2.3,
-            BLUE,
+            col,
         ),
-        Wifi => {
-            for r in [7., 12.] {
-                arc(c, x, y + 6., r, PI + 0.78, TAU - 0.78, 2.6, BLUE);
-            }
-            dot(c, x, y + 5.5, 2.3, BLUE);
+        Focus => {
+            arc(c, x, y, 7., 0.34, 4.37, col);
+            arc(c, x + 5., y - 5., 7.5, 1.36, 3.36, col);
         }
-        Display => sun(c, x, y, 1.),
         Night => {
-            arc(c, x, y, 9., 0., TAU, 2., WHITE);
-            for i in -8..=8 {
-                let d = (72. - (i * i) as f32).sqrt();
-                c.line(x, y + i as f32, x + d, y + i as f32, 1.2, WHITE);
+            arc(c, x, y + 2., 4., PI, TAU, col);
+            for i in 0..5 {
+                let (s, t) = (i as f32 * FRAC_PI_4).sin_cos();
+                c.line(
+                    x + 6. * t,
+                    y + 2. - 6. * s,
+                    x + 8. * t,
+                    y + 2. - 8. * s,
+                    1.3,
+                    col,
+                );
             }
-        }
-        Project => {
-            path(
-                c,
-                x,
-                y,
-                &[(-10., 2.), (-10., -7.), (5., -7.), (5., -3.)],
-                1.9,
-                WHITE,
-            );
-            path(
-                c,
-                x,
-                y,
-                &[(-5., -3.), (10., -3.), (10., 7.), (-5., 7.), (-5., -3.)],
-                1.9,
-                WHITE,
-            );
+            c.line(x - 7., y + 5., x + 7., y + 5., 1.4, col);
+            c.line(x - 4., y + 8., x + 4., y + 8., 1.4, col);
         }
         Settings => {
-            arc(c, x, y, 7.5, 0., TAU, 2.3, WHITE);
-            arc(c, x, y, 3., 0., TAU, 1.5, WHITE);
+            arc(c, x, y, 2., 0., TAU, col);
+            arc(c, x, y, 5.5, 0., TAU, col);
             for i in 0..8 {
-                let (s, t) = (i as f32 * PI / 4.).sin_cos();
-                c.line(x + 8. * s, y + 8. * t, x + 10. * s, y + 10. * t, 3., WHITE);
+                let (s, t) = (i as f32 * FRAC_PI_4).sin_cos();
+                c.line(x + 5.6 * t, y + 5.6 * s, x + 7. * t, y + 7. * s, 1.6, col);
             }
         }
-        Screenshot => {
-            for dx in [-1., 1.] {
-                for dy in [-1., 1.] {
-                    path(
-                        c,
-                        x,
-                        y,
-                        &[(dx * 9., dy * 4.), (dx * 9., dy * 8.), (dx * 5., dy * 8.)],
-                        2.,
-                        WHITE,
-                    );
-                }
+        Search => {
+            arc(c, x - 1., y - 1., 5., 0., TAU, col);
+            c.line(x + 3., y + 3., x + 6., y + 6., 1.5, col);
+        }
+        Close => {
+            for d in [-4.5, 4.5] {
+                c.line(x - 4.5, y - d, x + 4.5, y + d, 1.5, col);
             }
-            arc(c, x, y, 3.8, 0., TAU, 2., WHITE);
         }
-        Power => {
-            path(
-                c,
-                x,
-                y,
-                &[(-10., -5.), (8., -5.), (8., 5.), (-10., 5.), (-10., -5.)],
-                1.8,
-                WHITE,
-            );
-            c.rect(x - 8., y - 3., 10., 6., 1., WHITE);
-            c.line(x + 11., y - 1., x + 11., y + 1., 2., WHITE);
+        Display => {
+            arc(c, x, y, 3.5, 0., TAU, col);
+            for i in 0..8 {
+                let (s, t) = (i as f32 * FRAC_PI_4).sin_cos();
+                c.line(x + 6. * s, y + 6. * t, x + 7.5 * s, y + 7.5 * t, 1.4, col);
+            }
         }
-        Focus => {
-            let mut b = PathBuilder::new();
-            b.move_to(x - 1., y - 10.);
-            b.cubic_to(x - 13., y - 8., x - 12., y + 10., x, y + 10.);
-            b.cubic_to(x + 5., y + 10., x + 8., y + 7., x + 9., y + 4.);
-            b.cubic_to(x + 1., y + 6., x - 5., y - 2., x - 1., y - 10.);
-            silhouette(c, b);
+        Sound => {
+            arc(c, x, y, 6., PI, TAU, col);
+            for d in [-1., 1.] {
+                path(
+                    c,
+                    x,
+                    y,
+                    &[
+                        (d * 6., 0.),
+                        (d * 6., 5.),
+                        (d * 3., 5.),
+                        (d * 3., 1.),
+                        (d * 6., 1.),
+                    ],
+                    col,
+                );
+            }
         }
         _ => {}
     }
 }
 
-fn tile(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, hot: bool) {
-    c.glass(x, y, w, h, r);
-    c.rect(
-        x + 1.,
-        y + 1.,
-        w - 2.,
-        h - 2.,
-        r - 1.,
-        if hot { 0xabda_ff44 } else { 0x0415_282d },
+fn speaker(c: &mut Canvas, x: f32, y: f32, muted: bool) {
+    path(
+        c,
+        x,
+        y,
+        &[
+            (-7., -2.5),
+            (-4., -2.5),
+            (-1., -5.5),
+            (-1., 5.5),
+            (-4., 2.5),
+            (-7., 2.5),
+            (-7., -2.5),
+        ],
+        WHITE,
     );
-}
-
-fn silhouette(c: &mut Canvas, mut b: PathBuilder) {
-    b.close();
-    if let Some(path) = b.finish() {
-        let scale = c.pix.width() as f32 / W as f32;
-        let mut fill = Paint::default();
-        fill.set_color_rgba8(255, 255, 255, 255);
-        c.pix.fill_path(
-            &path,
-            &fill,
-            FillRule::Winding,
-            Transform::from_scale(scale, scale),
-            None,
-        );
+    if muted {
+        for d in [-2.5, 2.5] {
+            c.line(x + 2., y - d, x + 7., y + d, 1.4, WHITE);
+        }
+    } else {
+        for r in [4., 7.5] {
+            arc(c, x - 1., y, r, -0.70, 0.70, WHITE);
+        }
     }
 }
 
-fn triangle(c: &mut Canvas, x: f32, y: f32, k: f32, dir: f32) {
-    let dx = 5.1 * k * dir;
-    let mut b = PathBuilder::new();
-    b.move_to(x - dx, y - 6.5 * k);
-    b.line_to(x + dx, y);
-    b.line_to(x - dx, y + 6.5 * k);
-    silhouette(c, b);
+fn slider(c: &mut Canvas, cy: i32, value: u8, available: bool, muted: bool, hover: Option<Action>) {
+    use Action::*;
+    let y = cy as f32;
+    let sound = cy == SOUND;
+    let active = matches!(
+        (sound, hover),
+        (true, Some(Volume(_) | Mute)) | (false, Some(Brightness(_) | Display))
+    );
+    c.rect(
+        26.,
+        y - 20.,
+        280.,
+        40.,
+        20.,
+        if active { 0x060b_2045 } else { 0x060b_2033 },
+    );
+    if sound {
+        speaker(c, 46., y, muted || value == 0);
+    } else {
+        symbol(c, 46., y, Display, SOFT);
+    }
+    if !available {
+        c.text(72., y, 12., "Open display settings", SOFT);
+        path(c, 244., y, &[(-2., -4.), (2., 0.), (-2., 4.)], SOFT);
+        return;
+    }
+    let v = value.min(100);
+    let num = format!("{v}%");
+    c.text(294. - c.measure(12., &num), y, 12., &num, WHITE);
+    let x = LEFT as f32;
+    let width = (RIGHT - LEFT) as f32;
+    let progress = width * v as f32 * 0.01;
+    c.rect(x, y - 2.5, width, 5., 2.5, 0xffff_ff45);
+    c.rect(
+        x,
+        y - 2.5,
+        progress,
+        5.,
+        2.5,
+        if muted { 0xffff_ff73 } else { 0xffff_fff2 },
+    );
+    dot(c, x + progress, y + 1., 8., 0x0507_191f);
+    dot(c, x + progress, y, if active { 8. } else { 7. }, WHITE);
 }
 
 fn label(c: &Canvas, value: &str, fallback: &str, size: f32) -> String {
@@ -275,8 +319,8 @@ fn label(c: &Canvas, value: &str, fallback: &str, size: f32) -> String {
     if text.is_empty() {
         return fallback.into();
     }
-    if chars.next().is_some() || c.measure(size, &text) > 78. {
-        let allowed = 78. - c.measure(size, "…");
+    if chars.next().is_some() || c.measure(size, &text) > TITLE_W {
+        let allowed = TITLE_W - c.measure(size, "…");
         let mut width = 0.;
         let mut buf = [0u8; 4];
         for (i, ch) in text.char_indices() {
@@ -291,149 +335,149 @@ fn label(c: &Canvas, value: &str, fallback: &str, size: f32) -> String {
     text
 }
 
+// Tide landscape badge. No network artwork requests or album cache.
+fn cover(c: &mut Canvas, y: f32) {
+    c.rect(26., y - 22., 44., 44., 9., 0x6962_91ff);
+    let mut fill_band = |points: &[(f32, f32)], rgb: [u8; 3]| {
+        let mut b = PathBuilder::new();
+        b.move_to(26. + points[0].0, y - 22. + points[0].1);
+        for (x, t) in points.iter().skip(1) {
+            b.line_to(26. + x, y - 22. + t);
+        }
+        b.close();
+        if let Some(path) = b.finish() {
+            let mut p = Paint::default();
+            p.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
+            c.pix.fill_path(
+                &path,
+                &p,
+                FillRule::Winding,
+                Transform::from_scale(c.scale, c.scale),
+                None,
+            );
+        }
+    };
+    fill_band(
+        &[(0., 9.), (44., 12.), (44., 33.), (0., 33.)],
+        [215, 143, 135],
+    );
+    fill_band(
+        &[(0., 16.), (44., 21.), (44., 34.), (0., 34.)],
+        [253, 186, 126],
+    );
+    fill_band(
+        &[
+            (0., 29.),
+            (12., 22.),
+            (26., 26.),
+            (44., 21.),
+            (44., 35.),
+            (0., 35.),
+        ],
+        [157, 96, 110],
+    );
+    fill_band(
+        &[
+            (0., 34.),
+            (23., 25.),
+            (44., 30.),
+            (44., 35.),
+            (37., 42.),
+            (7., 42.),
+            (0., 35.),
+        ],
+        [79, 65, 97],
+    );
+    fill_band(
+        &[
+            (3., 40.),
+            (33., 25.),
+            (44., 22.),
+            (44., 35.),
+            (41., 41.),
+            (36., 44.),
+            (8., 44.),
+        ],
+        [40, 43, 72],
+    );
+    dot(c, 54., y - 5., 3.5, 0xfffa_cfff);
+}
+
 fn player(c: &mut Canvas, state: &State, hover: Option<Action>) {
     use Action::*;
-    tile(c, 167., 6., 155., 124., 30., false);
-    // A sunset badge in place of placeholder album art.
-    c.rect(183., 22., 38., 38., 12., 0x5844_acff);
-    for (j, col) in [0xcd5c_91ff, 0xf880_68ff, 0xfdac_61ff].iter().enumerate() {
-        let top = 27. + j as f32 * 5.;
-        c.rect(183., top, 38., 60. - top, 11., *col);
-    }
-    dot(c, 202., 44., 7., 0xffed_b3ff);
-    c.rect(184., 47., 36., 13., 6.5, 0xeb6b_46ff);
-    c.text(230., 34., 13., &label(c, &state.title, "Media", 13.), WHITE);
+    let y = MEDIA as f32;
+    cover(c, y);
     c.text(
-        230.,
-        51.,
-        11.,
-        &label(c, &state.artist, "Playback", 11.),
-        0xe7f2_ffdf,
+        78.,
+        y - 8.,
+        13.,
+        &label(c, &state.title, "Media", 13.),
+        WHITE,
     );
-    for (a, x) in [(Prev, 199.), (Play, 245.), (Next, 291.)] {
+    c.text(
+        78.,
+        y + 9.,
+        11.5,
+        &label(
+            c,
+            &state.artist,
+            if state.playing { "Playing" } else { "Playback" },
+            11.5,
+        ),
+        SOFT,
+    );
+    for (a, x) in PLAYER.map(|(x, a)| (a, x as f32)) {
         if hover == Some(a) {
-            dot(c, x, 101., 18., 0xffff_ff32);
+            dot(c, x, y, 17., 0xffff_ff25);
         }
         match a {
             Play if state.playing => {
-                for d in [-5., 5.] {
-                    c.rect(x + d - 3., 92., 6., 18., 1.8, WHITE);
+                for d in [-3.5, 3.5] {
+                    c.rect(x + d - 1.5, y - 6., 3., 12., 1., WHITE);
                 }
             }
-            Play => triangle(c, x + 1., 101., 1.45, 1.),
             _ => {
-                for d in [-4., 4.] {
-                    triangle(c, x + d, 101., 0.78, if a == Prev { -1. } else { 1. });
+                let d = if a == Prev { -1. } else { 1. };
+                let k = if a == Play { 1.15 } else { 1. };
+                let t = if a == Play { 1. } else { 0. };
+                path(
+                    c,
+                    x + t,
+                    y,
+                    &[
+                        (-4. * d * k, -5.5 * k),
+                        (4.5 * d * k, 0.),
+                        (-4. * d * k, 5.5 * k),
+                        (-4. * d * k, -5.5 * k),
+                    ],
+                    WHITE,
+                );
+                if a != Play {
+                    c.line(x + 6. * d, y - 5.5, x + 6. * d, y + 5.5, 1.4, WHITE);
                 }
             }
         }
     }
-}
-fn speaker(c: &mut Canvas, x: f32, y: f32, muted: bool) {
-    c.rect(x - 9., y - 3., 6., 6., 1., WHITE);
-    let mut b = PathBuilder::new();
-    b.move_to(x - 6., y - 3.);
-    b.line_to(x - 1., y - 7.);
-    b.line_to(x - 1., y + 7.);
-    b.line_to(x - 6., y + 3.);
-    silhouette(c, b);
-    if muted {
-        for k in [-3., 3.] {
-            c.line(x + 2., y - k, x + 8., y + k, 1.7, WHITE);
-        }
-    } else {
-        for r in [5., 9.] {
-            arc(c, x - 1., y, r, -0.78, 0.78, 1.8, WHITE);
-        }
-    }
-}
-
-fn slider(
-    c: &mut Canvas,
-    top: i32,
-    value: u8,
-    available: bool,
-    muted: bool,
-    hover: Option<Action>,
-) {
-    let sound = top == SOUND;
-    let y = top as f32;
-    let active = matches!(
-        (sound, hover),
-        (true, Some(Action::Volume(_) | Action::Mute))
-            | (false, Some(Action::Brightness(_) | Action::Display))
-    );
-    tile(c, 6., y, 316., 54., 26., active);
-    c.text(
-        24.,
-        y + 15.,
-        12.,
-        if sound { "Sound" } else { "Display" },
-        WHITE,
-    );
-    if sound {
-        speaker(c, 299., y + 32., muted);
-    } else {
-        sun(c, 299., y + 32., 0.8);
-    }
-    if !available {
-        c.text(24., y + 35., 12., "Open display settings", 0xe0f1_ffff);
-        return;
-    }
-    let v = value.min(100);
-    let num = format!("{}%", v);
-    c.text(
-        RIGHT as f32 - c.measure(11., &num),
-        y + 15.,
-        11.,
-        &num,
-        0xe0f1_ffff,
-    );
-    let x = LEFT as f32;
-    let full = (RIGHT - LEFT) as f32;
-    let progress = full * v as f32 / 100.;
-    c.rect(x, y + 31., full, 8., 4., 0x000b_286e);
-    if progress > 0. {
-        c.rect(
-            x,
-            y + 31.,
-            progress.max(8.),
-            8.,
-            4.,
-            if muted { 0xffff_ff75 } else { 0xffff_fff2 },
-        );
-    }
-    dot(c, x + progress, y + 36., 7.5, 0x0000_0033);
-    dot(
-        c,
-        x + progress,
-        y + 35.,
-        if active { 7.5 } else { 6.5 },
-        WHITE,
-    );
 }
 
 pub fn draw(c: &mut Canvas, state: &State, hover: Option<Action>) {
-    use Action::*;
-    for (y, a, title, sub) in [
-        (6., Bluetooth, "Bluetooth", "Devices"),
-        (72., Wifi, "Wi-Fi", "Networks"),
-    ] {
-        tile(c, 6., y, 153., 58., 29., hover == Some(a));
-        dot(c, 35., y + 29., 19., 0xfafc_ffff);
-        icon(c, 35., y + 29., a);
-        c.text(64., y + 21., 14., title, WHITE);
-        c.text(64., y + 38., 11., sub, 0xe8f2_ffdd);
+    c.glass(10., 10., 312., 366., 22.);
+    c.text(26., 40., 15., "Quick settings", WHITE);
+    for (x, a) in TOOLS {
+        if hover == Some(a) {
+            dot(c, x as f32, 40., 16., 0xffff_ff25);
+        }
+        symbol(c, x as f32, 40., a, SOFT);
     }
-    player(c, state, hover);
-    for (x, y, a) in DISCS {
-        let (x, y) = (x as f32, y as f32);
-        tile(c, x - 30., y - 30., 60., 60., 30., hover == Some(a));
-        icon(c, x, y, a);
+    for (x, a, name) in TILES {
+        let hot = hover == Some(a);
+        let x = x as f32;
+        // Shortcuts to system pages. A hover accent does not assert radio state.
+        dot(c, x, 93., 22., if hot { 0xe7f5_ffff } else { 0xffff_ff29 });
+        symbol(c, x, 93., a, if hot { 0x182b_46ff } else { WHITE });
+        c.center(x, 128., 11.5, name, WHITE);
     }
-    tile(c, 169., 208., 153., 60., 30., hover == Some(Focus));
-    icon(c, 208., 238., Focus);
-    c.text(229., 238., 15., "Focus", WHITE);
+    slider(c, SOUND, state.volume, true, state.muted, hover);
     slider(
         c,
         DISPLAY,
@@ -442,57 +486,79 @@ pub fn draw(c: &mut Canvas, state: &State, hover: Option<Action>) {
         false,
         hover,
     );
-    slider(c, SOUND, state.volume, true, state.muted, hover);
+    let y = OUTPUT as f32;
+    if hover == Some(Action::Sound) {
+        c.rect(26., y - 20., 280., 40., 20., 0xffff_ff1a);
+    }
+    symbol(c, 46., y, Action::Sound, SOFT);
+    c.center(166., y, 12.5, "Audio output", WHITE);
+    path(c, 291., y, &[(-2., -4.), (2., 0.), (-2., 4.)], SOFT);
+    c.rect(26., 302., 280., 1., 0., 0xffff_ff3b);
+    player(c, state, hover);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use Action::*;
+
     #[test]
-    fn media_labels_fit_their_tile() {
+    fn media_labels_fit_before_transport() {
         let c = Canvas::new(1, 1, 1., 0, 0, 1440, 900);
-        assert_eq!(label(&c, "  ", "Media", 13.), "Media");
-        let title = label(&c, &"東京 — 夏 🎶 ".repeat(50), "Media", 13.);
-        assert!(title.ends_with('…'));
-        assert!(c.measure(13., &title) <= 78.01);
+        assert_eq!(label(&c, "   ", "Media", 13.), "Media");
+        for text in ["東京 — 夏 🎶 ", "An extremely long title ", "Z\nZ"] {
+            let title = label(&c, &text.repeat(50), "Media", 13.);
+            assert!(title.ends_with('…'));
+            assert!(c.measure(13., &title) <= TITLE_W + 0.01);
+            assert!(!title.chars().any(char::is_control));
+        }
     }
+
     #[test]
-    fn controls_have_distinct_centers() {
-        for (x, y, a) in DISCS.into_iter().chain([
-            (24, 35, Bluetooth),
-            (90, 101, Wifi),
-            (199, 101, Prev),
-            (245, 101, Play),
-            (291, 101, Next),
-            (208, 238, Focus),
-            (299, 308, Display),
-            (299, 370, Mute),
-        ]) {
+    fn shortcuts_and_transport_match_artwork() {
+        for (x, y, a) in TOOLS
+            .map(|(x, a)| (x, 40, a))
+            .into_iter()
+            .chain(TILES.map(|(x, a, _)| (x, 93, a)))
+            .chain(PLAYER.map(|(x, a)| (x, MEDIA, a)))
+            .chain([
+                (46, SOUND, Mute),
+                (46, DISPLAY, Display),
+                (166, OUTPUT, Sound),
+            ])
+        {
             assert_eq!(hit(x, y), Some(a));
         }
     }
+
     #[test]
-    fn slider_mapping_is_monotone_and_clamped() {
+    fn captured_sliders_are_monotone_and_clamped() {
         let mut last = 0;
-        for x in 12..282 {
-            let v = percent(x);
+        for x in 61..=257 {
+            let Volume(v) = drag(Volume(42), x) else {
+                panic!()
+            };
             assert!((last..=100).contains(&v));
-            assert_eq!(hit(x, DISPLAY + 35), Some(Brightness(v)));
-            assert_eq!(hit(x, SOUND + 35), Some(Volume(v)));
+            assert_eq!(hit(x, SOUND), Some(Volume(v)));
+            assert_eq!(hit(x, DISPLAY), Some(Brightness(v)));
             last = v;
         }
-        assert_eq!(percent(10), 0);
         assert_eq!(last, 100);
+        assert_eq!(drag(Brightness(34), i32::MAX), Brightness(100));
+        assert_eq!(drag(Volume(34), i32::MIN), Volume(0));
+        assert_eq!(drag(Mute, i32::MAX), Mute);
     }
+
     #[test]
-    fn transparent_gaps_and_outside_are_inert() {
+    fn gaps_and_read_only_percentages_are_inert() {
         for (x, y) in [
             (0, 0),
             (6, 6),
-            (164, 90),
-            (83, 170),
-            (10, 273),
+            (164, 144),
+            (83, 199),
+            (280, SOUND),
+            (295, DISPLAY),
+            (100, 302),
             (W, H),
             (-1, 17),
             (i32::MIN, i32::MAX),
