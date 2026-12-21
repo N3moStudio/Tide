@@ -35,6 +35,7 @@ jobs:
           if ([BitConverter]::ToUInt16($pe,$offset+4) -ne 0xaa64) { throw "Wrong architecture" }
           if ([BitConverter]::ToUInt16($pe,$offset+92) -ne 2) { throw "Not a GUI application" }
           Copy-Item README.md,THIRD-PARTY.txt dist
+          Copy-Item -Recurse docs dist
           $hash = (Get-FileHash dist/Tide.exe).Hash.ToLowerInvariant()
           "$hash  Tide.exe" | Set-Content dist/SHA256SUMS.txt
       - name: Start Tide, sample idle resources and quit

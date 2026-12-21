@@ -46,4 +46,4 @@ The portable cross-build uses Rust 1.91.1 and LLVM-MinGW UCRT 20261215 on Linux.
 
 On Linux, cargo test --locked --release runs the portable tests. cargo run --release renders Tide-preview.png using DejaVu Sans. Append -- --search for the search preview or -- --wallpaper to generate a separate 2560 by 1600 BMP.
 
-On Windows check panel dismissal, speaker selection, media transport, brightness, taskbar changes, previous wallpaper recovery, a full-screen app, sleep and resume, and 125–200% display scaling. The preview still needs a hardware smoke test. Third-party notices are in THIRD-PARTY.txt.
+On Windows check panel dismissal, speaker selection, media transport, brightness, taskbar changes, previous wallpaper recovery, a full-screen app, sleep and resume, and 125–200% display scaling. The workflow checks startup and shutdown on a Windows Arm VM. Physical laptop controls still need a hardware test. Third-party notices are in THIRD-PARTY.txt.
