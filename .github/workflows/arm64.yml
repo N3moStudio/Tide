@@ -65,14 +65,64 @@ jobs:
             [DllImport("user32.dll")]
             static extern IntPtr GetForegroundWindow();
             [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+            static extern IntPtr CreateWindowEx(int ex, string cls, string title, int style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+            [DllImport("user32.dll")]
+            static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")]
+            static extern bool ShowWindow(IntPtr h, int cmd);
+            [DllImport("user32.dll")]
+            static extern bool DestroyWindow(IntPtr h);
+            [DllImport("user32.dll")]
+            static extern bool PeekMessage(IntPtr msg, IntPtr hwnd, uint start, uint end, uint remove);
+            [DllImport("user32.dll")]
+            static extern IntPtr DispatchMessage(IntPtr msg);
+            static readonly ManualResetEvent ready = new ManualResetEvent(false);
+            static readonly ManualResetEvent stop = new ManualResetEvent(false);
+            static Thread desktop;
+            // Hosted VMs can start with a fullscreen system surface. Put a real
+            // normal window in front for the non-fullscreen part of this test.
+            public static void Prepare() {
+              Console.WriteLine("Before normal window " + Describe(GetForegroundWindow()));
+              desktop = new Thread(() => {
+                var msg = Marshal.AllocHGlobal(128);
+                IntPtr sample = IntPtr.Zero;
+                try {
+                  sample = CreateWindowEx(0, "STATIC", "Tide test document", 0x00cf0000,
+                    150, 150, 400, 280, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                  if (sample == IntPtr.Zero) return;
+                  ShowWindow(sample, 1);
+                  SetForegroundWindow(sample);
+                  ready.Set();
+                  while (!stop.WaitOne(16)) {
+                    while (PeekMessage(msg, IntPtr.Zero, 0, 0, 1)) DispatchMessage(msg);
+                  }
+                } finally {
+                  if (sample != IntPtr.Zero) DestroyWindow(sample);
+                  Marshal.FreeHGlobal(msg);
+                }
+              });
+              desktop.IsBackground = true;
+              desktop.Start();
+              if (!ready.WaitOne(5000)) throw new Exception("Test document did not start");
+              Thread.Sleep(600);
+              Console.WriteLine("After normal window " + Describe(GetForegroundWindow()));
+            }
+            public static void Finish() {
+              stop.Set();
+              if (desktop != null) desktop.Join(3000);
+            }
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)]
             static extern int GetClassName(IntPtr wnd, System.Text.StringBuilder text, int length);
             static string Describe(IntPtr wnd) {
               var cls = new System.Text.StringBuilder(100);
               GetClassName(wnd, cls, 100);
               GetWindowThreadProcessId(wnd, out uint owner);
               GetClientRect(wnd, out Rect rect);
-              return String.Format("hwnd={0} pid={1} class={2} visible={3} size={4}x{5}",
-                wnd, owner, cls, IsWindowVisible(wnd), rect.right, rect.bottom);
+              string process = "";
+              try { using (var app = Process.GetProcessById((int)owner)) process = app.ProcessName; }
+              catch (ArgumentException) {}
+              return String.Format("hwnd={0} pid={1} class={2} visible={3} size={4}x{5} process={6}",
+                wnd, owner, cls, IsWindowVisible(wnd), rect.right, rect.bottom, process);
             }
             static IntPtr Wait(Process p, string title, bool visible) {
               var timer = Stopwatch.StartNew();
@@ -174,13 +224,18 @@ jobs:
             }
           }
           '@
-          $p = Start-Process -FilePath (Resolve-Path dist/Tide.exe) -PassThru
+          $p = $null
           try {
+            [TideTest]::Prepare()
+            $p = Start-Process -FilePath (Resolve-Path dist/Tide.exe) -PassThru
             $summary = [TideTest]::Check($p)
             $summary >> $env:GITHUB_STEP_SUMMARY
           } finally {
-            if (-not $p.HasExited) { $p.Kill() }
-            $p.Dispose()
+            if ($p) {
+              if (-not $p.HasExited) { $p.Kill() }
+              $p.Dispose()
+            }
+            [TideTest]::Finish()
           }
       - uses: actions/upload-artifact@v4
         with:
