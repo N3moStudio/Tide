@@ -19,11 +19,12 @@ jobs:
           persist-credentials: false
       - name: Native Rust toolchain
         run: |
-          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal --component rustfmt
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal --component rustfmt,clippy
           rustup override set stable-aarch64-pc-windows-msvc
           $rc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\arm64\rc.exe" | Sort-Object FullName | Select-Object -Last 1
           if ($rc) { $rc.DirectoryName >> $env:GITHUB_PATH }
       - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets --target aarch64-pc-windows-msvc
       - run: cargo test --release --locked --target aarch64-pc-windows-msvc
       - run: cargo build --release --locked --target aarch64-pc-windows-msvc
       - name: Validate PE and package
@@ -38,42 +39,120 @@ jobs:
           Copy-Item -Recurse docs dist
           $hash = (Get-FileHash dist/Tide.exe).Hash.ToLowerInvariant()
           "$hash  Tide.exe" | Set-Content dist/SHA256SUMS.txt
-      - name: Start Tide, sample idle resources and quit
+      - name: Start Tide, measure idle, exercise split controls and verify shutdown
         run: |
           Add-Type -TypeDefinition @'
           using System;
+          using System.Diagnostics;
           using System.Runtime.InteropServices;
+          using System.Threading;
           public static class TideTest {
+            [StructLayout(LayoutKind.Sequential)]
+            struct Rect { public int left, top, right, bottom; }
             [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-            public static extern IntPtr FindWindow(string cls, string title);
+            static extern IntPtr FindWindow(string cls, string title);
             [DllImport("user32.dll")]
-            public static extern bool IsWindowVisible(IntPtr h);
+            static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
             [DllImport("user32.dll")]
-            public static extern bool PostMessage(IntPtr h, uint id, IntPtr w, IntPtr l);
+            static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")]
+            static extern bool GetClientRect(IntPtr h, out Rect r);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+            static extern bool PostMessage(IntPtr h, uint id, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")]
+            static extern uint GetGuiResources(IntPtr process, uint type);
+
+            static IntPtr Wait(Process p, string title, bool visible) {
+              var timer = Stopwatch.StartNew();
+              do {
+                if (p.HasExited) throw new Exception("Unexpected exit " + p.ExitCode);
+                var h = FindWindow("Tide.Glass.Shell.v1", title);
+                if (h != IntPtr.Zero && GetWindowThreadProcessId(h, out uint pid) != 0 &&
+                    pid == p.Id && IsWindowVisible(h) == visible) return h;
+                Thread.Sleep(15);
+              } while (timer.ElapsedMilliseconds < 15000);
+              throw new Exception("Timed out waiting for " + title + " visible=" + visible);
+            }
+            static void Send(IntPtr h, uint id, int w = 0, int l = 0) {
+              if (!PostMessage(h, id, (IntPtr)w, (IntPtr)l))
+                throw new Exception("Could not post " + id);
+            }
+            static void Exercise(Process p, string button, string panel, bool grip) {
+              var h = Wait(p, button, true);
+              Wait(p, panel, false);
+              // Use pixel coordinates relative to the actual control, regardless of DPI.
+              if (!GetClientRect(h, out Rect r) || r.right <= 1 || r.bottom <= 1)
+                throw new Exception("Invalid control bounds for " + button);
+              int x = button == "Tide" ? r.right * 4 / 5 : r.right / 2;
+              int xy = ((r.bottom / 2) << 16) | x;
+              Send(h, 0x201, 1, xy);
+              Send(h, 0x202, 0, xy);
+              var shown = Wait(p, panel, true);
+              if (grip) {
+                Wait(p, button, false);
+                Wait(p, button == "Tide Dock" ? "Tide Windows" : "Tide Dock", true);
+              }
+              if (panel == "Tide Search") {
+                foreach (char c in "note") Send(shown, 0x102, c);
+                Send(shown, 0x100, 0x28);
+                Send(shown, 0x100, 0x26);
+                Send(shown, 0x102, 8);
+              }
+              Send(shown, 0x100, 0x1b);
+              Wait(p, panel, false);
+              Wait(p, button, true);
+            }
+            static void Cycle(Process p) {
+              Exercise(p, "Tide Dock", "Tide Switcher", true);
+              Exercise(p, "Tide Windows", "Tide Switcher", true);
+            }
+            public static string Check(Process p) {
+              var bar = Wait(p, "Tide", true);
+              Wait(p, "Tide Clock", true);
+              Wait(p, "Tide Dock", true);
+              Wait(p, "Tide Windows", true);
+              Wait(p, "Tide Switcher", false);
+              Thread.Sleep(3000);
+              p.Refresh();
+              double cpu = p.TotalProcessorTime.TotalSeconds;
+              var time = Stopwatch.StartNew();
+              Thread.Sleep(60000);
+              p.Refresh();
+              double pct = 100 * (p.TotalProcessorTime.TotalSeconds - cpu) / time.Elapsed.TotalSeconds;
+              string idle = String.Format("Runner idle over 60 s. CPU {0:F3}% of one core. Working set {1:F2} MiB. Private commit {2:F2} MiB.",
+                pct, p.WorkingSet64 / 1048576.0, p.PrivateMemorySize64 / 1048576.0);
+              Console.WriteLine(idle);
+              // No global input, app launches, or changes to user settings.
+              Exercise(p, "Tide", "Tide Search", false);
+              Exercise(p, "Tide Clock", "Tide Control Center", false);
+              Cycle(p);
+              Thread.Sleep(1000);
+              p.Refresh();
+              long gdi = GetGuiResources(p.Handle, 0), user = GetGuiResources(p.Handle, 1);
+              int handles = p.HandleCount;
+              long mem = p.PrivateMemorySize64;
+              for (int i = 0; i < 16; ++i) Cycle(p);
+              Thread.Sleep(1000);
+              p.Refresh();
+              long gdi2 = GetGuiResources(p.Handle, 0), user2 = GetGuiResources(p.Handle, 1);
+              string summary = String.Format("32 switcher cycles. GDI {0} to {1}. USER {2} to {3}. Handles {4} to {5}. Private change {6:F2} MiB.",
+                gdi, gdi2, user, user2, handles, p.HandleCount, (p.PrivateMemorySize64 - mem) / 1048576.0);
+              Console.WriteLine(summary);
+              if (gdi == 0 || user == 0 || gdi2 == 0 || user2 == 0)
+                throw new Exception("GUI counters unavailable");
+              if (gdi2 > gdi + 4 || user2 > user + 4 || p.HandleCount > handles + 16)
+                throw new Exception("Sustained handle growth: " + summary);
+              Send(bar, 0x10);
+              if (!p.WaitForExit(8000) || p.ExitCode != 0)
+                throw new Exception("Tide did not exit normally");
+              return idle + Environment.NewLine + Environment.NewLine + summary;
+            }
           }
           '@
           $p = Start-Process -FilePath (Resolve-Path dist/Tide.exe) -PassThru
           try {
-            for ($i=0; $i -lt 60; $i++) {
-              if ($p.HasExited) { throw "Tide exited on startup" }
-              $bar = [TideTest]::FindWindow('Tide.Glass.Shell.v1','Tide')
-              $dock = [TideTest]::FindWindow('Tide.Glass.Shell.v1','Tide Dock')
-              if ([TideTest]::IsWindowVisible($dock) -and [TideTest]::IsWindowVisible($bar)) { break }
-              Start-Sleep -Milliseconds 250
-            }
-            if ($i -ge 60) { throw "Missing dock or menu bar" }
-            Start-Sleep -Seconds 3
-            $p.Refresh()
-            $cpu = $p.TotalProcessorTime.TotalSeconds
-            $time = [Diagnostics.Stopwatch]::StartNew()
-            Start-Sleep -Seconds 15
-            $p.Refresh()
-            $pct = 100 * ($p.TotalProcessorTime.TotalSeconds - $cpu) / $time.Elapsed.TotalSeconds
-            $line = 'Runner idle over 15 s. CPU {0:F3}% of one core. Working set {1:F2} MiB. Private commit {2:F2} MiB.' -f $pct, ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB)
-            Write-Output $line
-            $line >> $env:GITHUB_STEP_SUMMARY
-            if (-not [TideTest]::PostMessage($bar,0x0010,0,0)) { throw 'Cannot send WM_CLOSE' }
-            if (-not $p.WaitForExit(8000) -or $p.ExitCode -ne 0) { throw 'Tide did not exit normally' }
+            $summary = [TideTest]::Check($p)
+            $summary >> $env:GITHUB_STEP_SUMMARY
           } finally {
             if (-not $p.HasExited) { $p.Kill() }
             $p.Dispose()

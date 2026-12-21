@@ -7,6 +7,8 @@ mod desktop;
 #[cfg(windows)]
 mod device;
 mod dock;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod reveal;
 mod search;
 mod wall;
 #[cfg(windows)]
@@ -43,38 +45,66 @@ fn main() {
             None,
         );
     };
-    window(sw, bar::H, 0, 0, &|c| {
-        bar::draw(c, sw, "Sun Dec 20   5:41 PM", Some(82))
+    use reveal::Edge;
+    let has = |flag: &str| std::env::args().any(|s| s == flag);
+    window(bar::LEFT, bar::H, 8, 8, &bar::left);
+    window(bar::RIGHT, bar::H, sw - bar::RIGHT - 8, 8, &|c| {
+        bar::right(c, "7:23 PM", Some(78))
     });
-    window(
-        dock::W,
-        dock::H,
-        (sw - dock::W) / 2,
-        sh - dock::H - 3,
-        &|c| {
-            dock::base(c);
-            dock::draw(c, None, 0., &[true, false, true])
-        },
-    );
-    if std::env::args().any(|x| x == "--search") {
+    let active = if has("--windows") {
+        Some(Edge::Left)
+    } else if has("--controls") || has("--search") || has("--clean") {
+        None
+    } else {
+        Some(Edge::Bottom)
+    };
+    for edge in [Edge::Left, Edge::Bottom] {
+        if Some(edge) == active {
+            let mut switch = dock::sample(edge == Edge::Left, sw, sh);
+            if has("--group") {
+                switch.click(80, 36);
+            }
+            let (w, h) = switch.size();
+            let (x, y) = edge.at(sw, sh, (w, h));
+            window(w, h, x, y, &|c| switch.draw(c));
+        } else {
+            let (w, h) = edge.grip();
+            let (x, y) = edge.at(sw, sh, (w, h));
+            window(w, h, x, y, &|c| bar::grip(c, edge == Edge::Left));
+        }
+    }
+    if has("--search") {
         let mut s = search::Search::new();
         s.reset();
-        window(search::W, search::H, (sw - search::W) / 2, 120, &|c| {
-            s.draw(c)
-        });
-    } else {
-        window(controls::W, controls::H, sw - controls::W - 8, 36, &|c| {
-            controls::draw(
-                c,
-                &controls::State {
-                    volume: 68,
-                    brightness: 64,
-                    brightness_available: true,
-                    ..Default::default()
-                },
-                None,
-            )
-        });
+        window(
+            search::W,
+            search::H,
+            (sw - search::W) / 2,
+            (sh - search::H) / 3,
+            &|c| s.draw(c),
+        );
+    } else if has("--controls") {
+        window(
+            controls::W,
+            controls::H,
+            sw - controls::W - 6,
+            bar::H + 6,
+            &|c| {
+                controls::draw(
+                    c,
+                    &controls::State {
+                        volume: 62,
+                        brightness: 89,
+                        brightness_available: true,
+                        playing: true,
+                        title: "Sunset Lover".into(),
+                        artist: "Petit Biscuit".into(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+            },
+        );
     }
     desktop.pix.save_png("Tide-preview.png").unwrap();
     if std::env::args().any(|x| x == "--wallpaper") {
@@ -96,14 +126,20 @@ mod integration {
     }
     #[test]
     fn desktop_surfaces_at_laptop_scaling() {
-        for scale in [1., 1.25, 1.5, 2.] {
-            let mut c = Canvas::new(dock::W, dock::H, scale, 384, 765, 1440, 900);
-            dock::base(&mut c);
-            let background = c.pix.clone();
-            for x in [90., 347., 578.] {
-                c.pix.data_mut().copy_from_slice(background.data());
-                dock::draw(&mut c, Some(x), 1., &[true; 10]);
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            for side in [true, false] {
+                let mut switch = dock::sample(side, 1440, 900);
+                let (w, h) = switch.size();
+                let mut c = Canvas::new(w, h, scale, 0, 0, 1440, 900);
+                switch.hover(80, 36);
+                switch.draw(&mut c);
                 verify(&c);
+                if !side {
+                    assert_eq!(switch.click(80, 36), dock::Outcome::Redraw);
+                    let mut c = Canvas::new(w, h, scale, 0, 0, 1440, 900);
+                    switch.draw(&mut c);
+                    verify(&c);
+                }
             }
             let mut p = Canvas::new(controls::W, controls::H, scale, 1104, 36, 1440, 900);
             controls::draw(

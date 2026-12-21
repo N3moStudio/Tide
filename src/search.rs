@@ -129,6 +129,13 @@ fn favorites() -> Vec<Entry> {
         Entry::new("Recycle Bin", "shell:RecycleBinFolder", "System"),
         Entry::new("Sound", "ms-settings:sound", "Settings"),
         Entry::new("Wi-Fi", "ms-settings:network-wifi", "Settings"),
+        Entry::new(
+            "Advanced display",
+            "ms-settings:display-advanced",
+            "Settings",
+        ),
+        Entry::new("Screen snip", "ms-screenclip:", "System"),
+        Entry::new("Power and battery", "ms-settings:powersleep", "Settings"),
         Entry::new("Windows Update", "ms-settings:windowsupdate", "Settings"),
     ]
 }
@@ -336,7 +343,7 @@ impl Search {
             text = &text[text.chars().next().unwrap().len_utf8()..];
         }
         let caret = 59. + c.measure(21., text);
-        c.rect(caret, 21., 2., 24., 1., 0x6dc1ffff);
+        c.rect(caret, 21., 2., 24., 1., 0xe3edffff);
         if self.query.is_empty() {
             c.text(65., 32., 21., "Search apps and settings", SOFT);
         } else {
@@ -372,7 +379,7 @@ impl Search {
             let y = (TOP + row as i32 * ROW + ROW / 2) as f32;
             let active = self.cursor == self.offset + row;
             if active {
-                c.rect(12., y - 21., w - 24., 42., 12., 0x237df4e5);
+                c.rect(12., y - 21., w - 24., 42., 12., 0xe4efff37);
                 c.rect(19., y - 20., w - 38., 1., 0.5, 0xffffff48);
             }
             entry.icon(c, y);
@@ -428,7 +435,8 @@ mod tests {
             s.input(c)
         }
         assert_eq!(s.selected(), Some("ms-settings:display"));
-        assert_eq!(s.hit(40, TOP + ROW), None);
+        assert_eq!(s.hit(40, TOP + ROW), Some(1));
+        assert_eq!(s.at(1), Some("ms-settings:display-advanced"));
     }
 
     #[test]

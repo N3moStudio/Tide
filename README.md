@@ -1,49 +1,45 @@
-# Tide 0.1.0 for Windows 11 on Arm
+# Tide 0.2.0 · Windows 11 ARM64
 
-Tide is a portable Rust desktop companion inspired by the Yadokari clip. It draws a top bar, magnifying dock, Control Center and search box on the primary monitor. Explorer stays running. Tide does not patch other applications, change their title bars, install a service or add a startup entry.
+Tide is a portable desktop companion written in Rust. Two glass corners and two short white lines sit on the primary display. The bottom line opens running apps. The left line opens individual windows. Tide leaves Explorer, Start, Alt+Tab and other apps' title bars in place.
 
-![Tide desktop preview rendered by the Rust UI](docs/desktop.jpg)
+![Rust preview of the sunset desktop and app bar with sample windows](docs/desktop.jpg)
 
-[Windows ARM64 builds and test results](https://github.com/N3moStudio/Tide/actions/workflows/arm64.yml) · Choose a successful run and download **Tide-Windows-ARM64** under Artifacts. GitHub requires sign-in for artifact downloads.
+## Try it
 
-## Start
+1. Quit an older Tide if it's running. Extract the entire ZIP and open **Tide.exe** as a regular user. This preview is unsigned. Windows may show a publisher warning.
+2. For the sunset, choose **Tide → Apply Tide wallpaper** and confirm. If you already applied the old blue wallpaper, choose **Restore previous wallpaper** first. Wallpaper changes are optional and persist after exit.
+3. For a cleaner desktop, choose **Tide → Auto-hide Windows taskbar** if it isn't already checked. Hover near the center of the white line above the very bottom of the screen. Moving all the way to the Windows edge can still reveal the Microsoft taskbar.
+4. Choose **Tide → Quit Tide** to exit. Tide releases the top work area and attempts to restore the previous taskbar auto-hide choice. No startup entry, service or administrator access is required. To remove Tide, restore your wallpaper while the app is running, quit and delete the extracted folder.
 
-1. Extract the ARM64 zip and open Tide.exe as a regular user. This preview is unsigned. Windows may show a publisher warning. The source is included in the separate source archive for review and rebuilding.
-2. Click **Tide** at the upper left. For the closest match, select **Apply Tide wallpaper** and then **Auto-hide Windows taskbar**. Each is optional. Both Windows settings persist when you quit. For a plain desktop you can also hide icons through the Windows desktop View menu.
-3. Click the sliders beside the clock for Control Center. Click **Search** or press **Ctrl+Alt+Space** if available. Press Escape to close a panel. Right-click the dock or top bar for the Tide menu.
-4. To revert, choose **Restore previous wallpaper**, toggle auto-hide back to your previous preference, and select **Quit Tide**. To uninstall, delete the extracted folder. If the UI stops responding, end Tide in Task Manager. You can change wallpaper and taskbar behavior directly through Windows Personalization.
+If a forced exit leaves the taskbar hidden, use **Windows Settings → Personalization → Taskbar → Taskbar behaviors**. The optional wallpaper feature requires a single accessible local JPG, PNG or BMP for all displays. It saves its original path in `%LOCALAPPDATA%\Tide\previous-wallpaper.txt`. Keep the original image in place. If another app changes the wallpaper in the meantime, use that path to restore it manually.
 
-## How the controls work
+## Controls
 
-- The dock offers ten fixed shortcuts. It can activate recognized running windows, including supported browsers. Indicators are best effort and a running app may open a new window. Mail invokes the default compose action. Trash opens Recycle Bin. **Hide dock** leaves the menu bar available.
-- Search indexes local Start Menu shortcuts and built-in system actions on demand. Use the arrow keys and Enter, or click a result. It does not search private file contents or run typed commands.
-- Volume, mute, media keys and supported laptop brightness use Windows APIs. Drag a slider and release to apply. Brightness requires a compatible internal display. A disabled brightness control opens Display settings. Track metadata refreshes on open and after playback actions. Other tiles open the relevant Windows setting or tool, including Bluetooth, Wi-Fi, Night Light, advanced display and screen snipping.
-- The wallpaper command requires one accessible static local JPG, PNG or BMP across all displays. It skips slideshows, mixed backgrounds and unsupported paths. It saves the prior file path at %LOCALAPPDATA%\Tide\previous-wallpaper.txt. Keep the old image available. If the wallpaper changes outside Tide, use the saved path to restore it manually.
+- **Bottom line** — hover for 80 ms or click. Click a single-window app to focus or restore it. An app with a count shows its windows in the same bar. Pick a title or use the back arrow to return to apps. Use the arrows on long lists.
+- **Left line** — choose a window directly from the list. It uses Windows Desktop Window Manager thumbnails when available. An icon or initials are the fallback. Disable **Live window previews** in the Tide menu if desired. Window titles come from Windows, including minimized windows. Hidden system windows, other virtual desktops marked as cloaked and most helper windows are filtered out. Browser tabs stay inside the browser.
+- **Tide** — wallpaper, taskbar, live previews, CPU and memory measurement, about and quit. Right-clicking a Tide surface also opens this menu.
+- **Magnifying glass** or **Ctrl+Alt+Space** when available — find Start menu shortcuts and built-in actions. Type, use the arrow keys and press Enter. Tide doesn't execute typed commands or index private documents.
+- **Clock** — volume, mute, brightness on compatible internal screens, audio output, media transport and settings shortcuts. Release sliders to apply changes. Device and media state refresh on open. Connectivity, Focus, Night light and audio output open Windows settings. Unsupported brightness opens Display settings.
+- **Dismiss** — move off the app or window panel for about a third of a second. Press Escape in focused search or controls, click outside, or click their button again. Fullscreen notifications hide the corners and edges. Windows handles other apps' restore and activation animations.
 
-## Appearance and resources
+## Resource use
 
-The glass shader math runs in Rust on small cached tiles. It bends and blurs Tide's own procedural wallpaper and leaves a translucent layer for live windows. It does not capture the desktop or refract the contents of other windows. The visual preview uses the same renderer with sample values. Fonts and wallpaper fit can vary on Windows.
+The main thread sleeps in the Windows message loop between events. The clock wakes once a minute. No continuous mouse polling, browser engine or desktop recording. Window enumeration runs on reveal. Switcher icons and thumbnail registrations are released on dismissal. The glass effect uses small cached samples of Tide's sunset, with a 6 MiB tile budget. It is translucent over other content. Windows composites the surfaces. Motion uses cached bitmaps and stops at rest. Reduced motion and battery saver skip the transitions.
 
-The main thread blocks between events. Only the clock timer is scheduled continuously, once a minute. Hover, drag and fade timers run during interaction. Icons are cached, the glass cache has a 6 MiB limit and sensor queries run on demand. No browser runtime is used. Windows composites the layered windows.
-
-For a local reading, select **Measure CPU and memory (10 s)** and leave the pointer off the dock. Compare against a second run while moving across the icons. The result reports CPU time as a fraction of one logical core, working set and private commit. Windows compositor cost is separate. No idle CPU, memory or battery target has been verified on Snapdragon hardware.
+Use **Tide → Measure CPU and memory (10 s)** to check performance on your machine. Leave the mouse off the handles during the sample. CPU is expressed as a fraction of one logical core. Working set and private commit are distinct Windows counters. Compositor and other process costs are separate.
 
 ## Build and verify
 
-On Windows with Rust and Visual Studio C++ ARM64 build tools, install the Windows SDK and run these commands from a developer terminal.
+See [Windows ARM64 builds and test results](https://github.com/N3moStudio/Tide/actions/workflows/arm64.yml). Download **Tide-Windows-ARM64** from a successful run when signed in. Verify the executable in the extracted folder with `Get-FileHash .\Tide.exe` against the included SHA256SUMS.txt.
+
+On Windows with the Windows SDK, Rust and Visual Studio C++ ARM64 build tools, use a developer terminal.
 
     rustup target add aarch64-pc-windows-msvc
-    cargo test --release --locked --target aarch64-pc-windows-msvc
-    cargo build --release --locked --target aarch64-pc-windows-msvc
+    cargo fmt --check
+    cargo clippy --all-targets --locked --release --target aarch64-pc-windows-msvc
+    cargo test --locked --release --target aarch64-pc-windows-msvc
+    cargo build --locked --release --target aarch64-pc-windows-msvc
 
-The Windows tests require a Windows host capable of running ARM64. The Actions workflow uses a Windows Arm runner. The executable is under target/aarch64-pc-windows-msvc/release. With rc.exe absent the MSVC build omits the icon.
+Use a Windows Arm host to run the Windows tests. The executable is under target/aarch64-pc-windows-msvc/release. With rc.exe absent, the MSVC build omits the icon. Actions checks packaging, startup, idle process counters, repeated opening and closing, and shutdown on a Windows Arm VM. Physical display controls, media devices, exclusive fullscreen games, sleep and multi-monitor configurations still need laptop testing.
 
-The portable cross-build uses Rust 1.91.1 and LLVM-MinGW UCRT 20261215 on Linux. Put LLVM-MinGW's bin directory on PATH and run the following commands.
-
-    rustup target add aarch64-pc-windows-gnullvm
-    cargo build --locked --release --target aarch64-pc-windows-gnullvm
-    cargo test --locked --release --target aarch64-pc-windows-gnullvm --no-run
-
-On Linux, cargo test --locked --release runs the portable tests. cargo run --release renders Tide-preview.png using DejaVu Sans. Append -- --search for the search preview or -- --wallpaper to generate a separate 2560 by 1600 BMP.
-
-On Windows check panel dismissal, speaker selection, media transport, brightness, taskbar changes, previous wallpaper recovery, a full-screen app, sleep and resume, and 125–200% display scaling. The workflow checks startup and shutdown on a Windows Arm VM. Physical laptop controls still need a hardware test. Third-party notices are in THIRD-PARTY.txt.
+On Linux, `cargo test --locked --release` runs the portable tests. `cargo run --release` renders Tide-preview.png using the Rust drawing code and sample data. Append `-- --clean`, `-- --windows`, `-- --group`, `-- --controls` or `-- --search` for other views. The sample icons, windows, fonts and battery values are illustrative. Third-party notices are in THIRD-PARTY.txt.

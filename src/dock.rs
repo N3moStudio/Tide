@@ -1,528 +1,687 @@
-//! The dock uses ten small rasterized vector tiles. The static background and
-//! tiles survive a whole hover gesture, so only transforms change each frame.
+//! One snapshot per reveal. The lower edge groups apps while the left edge
+//! lists individual windows. Both pick by snapshot index, never by title.
 use crate::art::Canvas;
-use std::f32::consts::TAU;
-use std::sync::OnceLock;
-use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Pixmap, Point, SpreadMode, Stroke, Transform,
-};
+use std::collections::HashMap;
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-pub const W: i32 = 672;
-pub const H: i32 = 132;
-pub const APPS: &[&str] = &[
-    "Files", "Search", "Browser", "Mail", "Photos", "Music", "Terminal", "Store", "Settings",
-    "Trash",
-];
-const PITCH: f32 = 54.;
-const GAP: f32 = 14.;
-const LEFT: f32 = (W as f32 - PITCH * APPS.len() as f32 - GAP) / 2.;
-const TOP: i32 = 62;
-const BOTTOM: f32 = 118.;
+const INK: u32 = 0xffff_ffff;
+const MUTED: u32 = 0xf0f3_ffcb;
+const MARGIN: i32 = 10;
+const ROW: i32 = 50;
+const HEADER: i32 = 46;
+const FOOTER: i32 = 40;
+const RAIL_WIDTH: i32 = 260;
+const BAR_HEIGHT: i32 = 72;
+const BACK: i32 = 66;
+const ARROW: i32 = 38;
 
-fn center(i: usize) -> f32 {
-    LEFT + (i as f32 + 0.5) * PITCH + if i + 1 == APPS.len() { GAP } else { 0. }
+pub struct Window {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub id: usize,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub pid: u32,
+    pub key: String,
+    pub name: String,
+    pub title: String,
+    pub icon: Option<Pixmap>,
 }
 
-pub fn hit(x: i32, y: i32) -> Option<usize> {
-    if !(TOP..H).contains(&y) {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    None,
+    Redraw,
+    Close,
+    Activate(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Group(usize),
+    Window(usize),
+    Back,
+    Prev,
+    Next,
+    Close,
+}
+
+struct Button {
+    target: Target,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+impl Button {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
     }
-    let x = x as f32;
-    (0..APPS.len()).find(|&i| (center(i) - PITCH * 0.5..center(i) + PITCH * 0.5).contains(&x))
-}
-
-#[derive(Clone, Copy)]
-struct Tile {
-    x: f32,
-    y: f32,
-    size: f32,
-}
-
-// Shift neighbors away from the pointer, tapering towards the ends. A stable
-// set of horizontal hit zones prevents oscillation as icons move underneath.
-fn layout(i: usize, mouse: Option<f32>, strength: f32) -> Tile {
-    let home = center(i);
-    let t = if mouse.is_some() {
-        strength.clamp(0., 1.)
-    } else {
-        0.
-    };
-    let d = (home - mouse.unwrap_or(home)) / PITCH;
-    let weight = (-0.76 * d * d).exp() * t;
-    let offset = 31. * (d * 0.86).tanh() / (1. + 0.061 * d * d);
-    let size = 45. + 25. * weight;
-    Tile {
-        x: home + offset * t,
-        y: BOTTOM - size - 4. * weight,
-        size,
-    }
-}
-
-/// Accept the lifted portion of a magnified tile as well as its resting slot.
-pub fn hit_hover(x: i32, y: i32, mouse: Option<f32>, strength: f32) -> Option<usize> {
-    hit(x, y).or_else(|| {
-        (0..APPS.len()).find(|&i| {
-            let tile = layout(i, mouse, strength);
-            (x as f32 - tile.x).abs() <= tile.size / 2.
-                && (tile.y..=tile.y + tile.size).contains(&(y as f32))
-        })
-    })
-}
-
-pub fn base(c: &mut Canvas) {
-    c.glass(LEFT - 12., TOP as f32, W as f32 - 2. * LEFT + 24., 69., 24.);
-}
-
-pub fn draw(c: &mut Canvas, mouse: Option<f32>, strength: f32, running: &[bool]) {
-    static ATLAS: OnceLock<[Pixmap; APPS.len()]> = OnceLock::new();
-    let atlas = ATLAS.get_or_init(|| std::array::from_fn(icon));
-    let sx = c.pix.width() as f32 / W as f32;
-    let sy = c.pix.height() as f32 / H as f32;
-    let tiles: [Tile; APPS.len()] = std::array::from_fn(|i| layout(i, mouse, strength));
-    let last = tiles.len() - 1;
-    let divider = (tiles[last - 1].x + tiles[last - 1].size / 2. + tiles[last].x
-        - tiles[last].size / 2.)
-        / 2.;
-    c.line(divider, 76., divider, 117., 1., 0xffffff56);
-    for (i, &tile) in tiles.iter().enumerate() {
-        let k = tile.size / 56.;
-        blit(
-            &mut c.pix,
-            &atlas[i],
-            (tile.x - 32. * k) * sx,
-            (tile.y - 4. * k) * sy,
-            k * sx / DENSITY,
-            k * sy / DENSITY,
-        );
-        if running.get(i).copied().unwrap_or(false) {
-            c.rect(tile.x - 2., 122., 4., 4., 2., 0xffffffe8);
-        }
-    }
-    if let Some(i) = mouse.and_then(|x| hit(x.round() as i32, TOP)) {
-        if strength > 0.5 {
-            let tile = tiles[i];
-            let w = c.measure(13., APPS[i]) + 25.;
-            let y = tile.y - 24.;
-            c.rect(tile.x - w / 2., y - 12., w, 27., 12., 0x040b1540);
-            c.rect(tile.x - w / 2., y - 13., w, 26., 12., 0xffffff70);
-            c.rect(tile.x - w / 2. + 1., y - 12., w - 2., 24., 11., 0x101c2aed);
-            c.center(tile.x, y, 13., APPS[i], 0xffffffff);
-        }
+    fn preview_rect(&self) -> (i32, i32, i32, i32) {
+        (self.x + 7, self.y + self.h / 2 - 18, 50, 36)
     }
 }
 
-// Scale premultiplied RGBA tiles directly into a clipped rectangle. The dock
-// only needs axis-aligned scaling, so skip path masks and shader dispatch.
-fn blit(dst: &mut Pixmap, src: &Pixmap, x: f32, y: f32, sx: f32, sy: f32) {
-    let w = dst.width() as usize;
-    let h = dst.height() as usize;
-    let stride = src.width() as usize;
-    let x0 = (x.ceil() as usize).min(w);
-    let x1 = ((x + sx * (src.width() - 1) as f32) as usize).min(w);
-    let y0 = (y.ceil() as usize).min(h);
-    let y1 = ((y + sy * (src.height() - 1) as f32) as usize).min(h);
-    if x1 <= x0 || y1 <= y0 {
-        return;
+pub struct Switcher {
+    pub windows: Vec<Window>,
+    groups: Vec<Vec<usize>>,
+    side: bool,
+    selected: Option<usize>,
+    page: usize,
+    pages: usize,
+    apps_page: usize,
+    hot: Option<Target>,
+    size: (i32, i32),
+    buttons: Vec<Button>,
+}
+
+impl Default for Switcher {
+    fn default() -> Self {
+        Self::new(Vec::new(), false, 620, 520)
     }
-    let source = src.data();
-    let output = dst.data_mut();
-    let at = |i: usize| u32::from_le_bytes(source[i..i + 4].try_into().unwrap());
-    let step = (65536. / sx).round() as usize;
-    let start = (((x0 as f32 + 0.5 - x) / sx - 0.5) * 65536.) as usize;
-    let limit = ((stride - 1) << 16) - 1;
-    for row in y0..y1 {
-        let v = ((((row as f32 + 0.5 - y) / sy - 0.5) * 256.) as usize)
-            .min(((src.height() as usize - 1) << 8) - 1);
-        let i = (v >> 8) * stride;
-        let f = (v & 255) as u32;
-        let mut column = start;
-        for p in output[(row * w + x0) * 4..(row * w + x1) * 4].chunks_exact_mut(4) {
-            let u = column.min(limit);
-            column += step;
-            let j = (i + (u >> 16)) * 4;
-            let g = ((u >> 8) & 255) as u32;
-            let upper = mix(at(j), at(j + 4), g);
-            let j = j + stride * 4;
-            let lower = mix(at(j), at(j + 4), g);
-            let color = mix(upper, lower, f);
-            let a = color >> 24;
-            if a != 0 {
-                let back = u32::from_le_bytes((*p).try_into().unwrap());
-                let out = color + attenuate(back, 255 - a);
-                p.copy_from_slice(&out.to_le_bytes());
+}
+
+impl Switcher {
+    pub fn new(windows: Vec<Window>, side: bool, screen_w: i32, screen_h: i32) -> Self {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        if !side {
+            let mut keys = HashMap::new();
+            for (i, win) in windows.iter().enumerate() {
+                let g = keys.entry(win.key.as_str()).or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[*g].push(i);
             }
         }
-    }
-}
-
-// Blend two pairs of independent eight-bit channels at a time.
-#[inline]
-fn mix(a: u32, b: u32, t: u32) -> u32 {
-    const MASK: u32 = 0x00ff00ff;
-    let pair =
-        |x: u32, y: u32| (((x & MASK) * (256 - t) + (y & MASK) * t + 0x00800080) >> 8) & MASK;
-    pair(a, b) | (pair(a >> 8, b >> 8) << 8)
-}
-
-// Rounded multiplication by opacity/255. This preserves alpha = 255 on
-// opaque backgrounds, including the areas directly under the shadows.
-#[inline]
-fn attenuate(pixel: u32, opacity: u32) -> u32 {
-    const MASK: u32 = 0x00ff00ff;
-    let pair = |x: u32| {
-        let p = (x & MASK) * opacity + 0x00800080;
-        ((p + ((p >> 8) & MASK)) >> 8) & MASK
-    };
-    pair(pixel) | (pair(pixel >> 8) << 8)
-}
-
-// The atlas occupies 640 KiB at all desktop scales. Draw on a 64-point
-// grid, leaving 4 points around each 56-point icon for soft shadows.
-const DENSITY: f32 = 2.;
-const WHITE: u32 = 0xffffffff;
-struct Glyph(Pixmap);
-fn rgba(c: u32) -> Color {
-    let [r, g, b, a] = c.to_be_bytes();
-    Color::from_rgba8(r, g, b, a)
-}
-fn path(p: &[(f32, f32)], close: bool) -> Path {
-    let mut b = PathBuilder::new();
-    b.move_to(p[0].0, p[0].1);
-    for &(x, y) in &p[1..] {
-        b.line_to(x, y);
-    }
-    if close {
-        b.close();
-    }
-    b.finish().unwrap()
-}
-fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
-    let mut p = PathBuilder::new();
-    let end = x + w;
-    let bottom = y + h;
-    let k = r * 0.3;
-    p.move_to(x + r, y);
-    p.line_to(end - r, y);
-    p.cubic_to(end - k, y, end, y + k, end, y + r);
-    p.line_to(end, bottom - r);
-    p.cubic_to(end, bottom - k, end - k, bottom, end - r, bottom);
-    p.line_to(x + r, bottom);
-    p.cubic_to(x + k, bottom, x, bottom - k, x, bottom - r);
-    p.line_to(x, y + r);
-    p.cubic_to(x, y + k, x + k, y, x + r, y);
-    p.close();
-    p.finish().unwrap()
-}
-impl Glyph {
-    fn fill(&mut self, p: &Path, top: u32, bottom: u32) {
-        let mut paint = Paint::default();
-        if top == bottom {
-            paint.set_color(rgba(top));
+        let size = if side {
+            let available = (screen_h - 140 - 2 * MARGIN - HEADER).max(ROW + FOOTER);
+            let rows = windows.len().max(1) as i32;
+            let height = if rows <= available / ROW {
+                rows * ROW
+            } else {
+                (available - FOOTER) / ROW * ROW + FOOTER
+            };
+            (RAIL_WIDTH, 2 * MARGIN + HEADER + height)
         } else {
-            paint.shader = LinearGradient::new(
-                Point::from_xy(0., p.bounds().top()),
-                Point::from_xy(0., p.bounds().bottom()),
-                vec![
-                    GradientStop::new(0., rgba(top)),
-                    GradientStop::new(1., rgba(bottom)),
-                ],
-                SpreadMode::Pad,
-                Transform::identity(),
-            )
-            .unwrap();
-        }
-        self.0.fill_path(
-            p,
-            &paint,
-            FillRule::Winding,
-            Transform::from_scale(DENSITY, DENSITY),
-            None,
-        );
-    }
-    fn stroke(&mut self, p: &Path, w: f32, c: u32) {
-        let mut paint = Paint::default();
-        paint.set_color(rgba(c));
-        let stroke = Stroke {
-            width: w,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
+            // Keep the same bounds while drilling into a group. This avoids
+            // moving the bar away from the mouse when its contents change.
+            let min_w = match groups.iter().map(Vec::len).max() {
+                Some(3..) => 548,
+                Some(2) => 404,
+                _ => 204,
+            };
+            let w = (groups.len() as i32 * 144 + 32).clamp(min_w, 1000);
+            (w.min((screen_w - 16).max(300)), BAR_HEIGHT)
         };
-        self.0.stroke_path(
-            p,
-            &paint,
-            &stroke,
-            Transform::from_scale(DENSITY, DENSITY),
-            None,
+        let mut result = Self {
+            windows,
+            groups,
+            side,
+            selected: None,
+            page: 0,
+            pages: 1,
+            apps_page: 0,
+            hot: None,
+            size,
+            buttons: Vec::new(),
+        };
+        result.layout();
+        result
+    }
+    pub fn size(&self) -> (i32, i32) {
+        self.size
+    }
+
+    /// Visible rail slots in logical coordinates. DWM can layer thumbnails on
+    /// top of the fallback icons without Tide reading any window contents.
+    #[cfg(any(windows, test))]
+    pub fn previews(&self) -> Vec<(usize, i32, i32, i32, i32)> {
+        if !self.side {
+            return Vec::new();
+        }
+        self.buttons
+            .iter()
+            .filter_map(|b| {
+                let Target::Window(i) = b.target else {
+                    return None;
+                };
+                let (x, y, w, h) = b.preview_rect();
+                Some((i, x, y, w, h))
+            })
+            .collect()
+    }
+
+    fn add(&mut self, target: Target, x: i32, y: i32, w: i32, h: i32) {
+        self.buttons.push(Button { target, x, y, w, h });
+    }
+
+    // Layout runs only on open, page changes or drilling into a group.
+    // Hit testing and drawing share these exact rectangles.
+    fn layout(&mut self) {
+        self.buttons.clear();
+        self.hot = None;
+        let (w, h) = self.size;
+        let len = if self.side {
+            self.windows.len()
+        } else if let Some(g) = self.selected {
+            self.groups[g].len()
+        } else {
+            self.groups.len()
+        };
+        let mut left = 16 + if self.selected.is_some() { BACK } else { 0 };
+        let mut right = w - 16;
+        let capacity = if self.side {
+            let body = h - 2 * MARGIN - HEADER;
+            let footer = if len > (body / ROW) as usize {
+                FOOTER
+            } else {
+                0
+            };
+            (body - footer) / ROW
+        } else {
+            let pitch = if self.selected.is_some() { 140 } else { 128 };
+            let space = right - left;
+            let nav = if len > (space / pitch) as usize {
+                2 * ARROW
+            } else {
+                0
+            };
+            (space - nav) / pitch
+        }
+        .max(1) as usize;
+        self.pages = len.div_ceil(capacity).max(1);
+        self.page = self.page.min(self.pages - 1);
+        let start = self.page * capacity;
+        let n = (len - start).min(capacity) as i32;
+        if self.side {
+            self.add(Target::Close, w - 52, 14, 36, 36);
+            if self.pages > 1 {
+                if self.page > 0 {
+                    self.add(Target::Prev, 19, h - 50, 44, 36);
+                }
+                if self.page + 1 < self.pages {
+                    self.add(Target::Next, w - 63, h - 50, 44, 36);
+                }
+            }
+            for i in 0..n {
+                self.add(
+                    Target::Window(start + i as usize),
+                    16,
+                    MARGIN + HEADER + i * ROW,
+                    w - 32,
+                    ROW - 2,
+                );
+            }
+        } else {
+            if self.selected.is_some() {
+                self.add(Target::Back, 16, 16, BACK - 4, 40);
+            }
+            if self.pages > 1 {
+                if self.page > 0 {
+                    self.add(Target::Prev, left, 16, ARROW - 2, 40);
+                }
+                if self.page + 1 < self.pages {
+                    self.add(Target::Next, right - ARROW + 2, 16, ARROW - 2, 40);
+                }
+                left += ARROW;
+                right -= ARROW;
+            }
+            for i in 0..n {
+                let idx = start + i as usize;
+                let t = match self.selected {
+                    Some(g) => Target::Window(self.groups[g][idx]),
+                    None => Target::Group(idx),
+                };
+                let x = left + (right - left) * i / n;
+                let end = left + (right - left) * (i + 1) / n;
+                self.add(t, x + 1, 16, end - x - 2, 40);
+            }
+        }
+    }
+    fn target(&self, x: i32, y: i32) -> Option<Target> {
+        self.buttons
+            .iter()
+            .find(|b| b.contains(x, y))
+            .map(|b| b.target)
+    }
+    pub fn hover(&mut self, x: i32, y: i32) -> bool {
+        let next = self.target(x, y);
+        if self.hot == next {
+            return false;
+        }
+        self.hot = next;
+        true
+    }
+    pub fn page(&mut self, delta: i32) -> bool {
+        let dest = self
+            .page
+            .saturating_add_signed(delta as isize)
+            .min(self.pages - 1);
+        if dest == self.page {
+            return false;
+        }
+        self.page = dest;
+        self.layout();
+        true
+    }
+    pub fn click(&mut self, x: i32, y: i32) -> Outcome {
+        match self.target(x, y) {
+            None => return Outcome::None,
+            Some(Target::Close) => return Outcome::Close,
+            Some(Target::Window(i)) => return Outcome::Activate(i),
+            Some(Target::Group(g)) => {
+                if self.groups[g].len() == 1 {
+                    return Outcome::Activate(self.groups[g][0]);
+                }
+                self.selected = Some(g);
+                self.apps_page = self.page;
+                self.page = 0;
+                self.layout();
+            }
+            Some(Target::Back) => {
+                self.selected = None;
+                self.page = self.apps_page;
+                self.layout();
+            }
+            Some(Target::Prev) => {
+                self.page(-1);
+            }
+            Some(Target::Next) => {
+                self.page(1);
+            }
+        }
+        self.hover(x, y);
+        Outcome::Redraw
+    }
+    pub fn draw(&self, c: &mut Canvas) {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        // A one-alpha bridge keeps Win32 mouse tracking across the shadow.
+        c.rect(0., 0., w, h, 0., 1);
+        c.glass(
+            10.,
+            10.,
+            w - 20.,
+            h - 20.,
+            if self.side { 22. } else { 20. },
         );
-    }
-    fn lines(&mut self, p: &[(f32, f32)], w: f32, c: u32) {
-        self.stroke(&path(p, false), w, c);
-    }
-    fn disk(&mut self, x: f32, y: f32, r: f32, c: u32) {
-        self.fill(&PathBuilder::from_circle(x, y, r).unwrap(), c, c);
-    }
-    fn ring(&mut self, x: f32, y: f32, r: f32, w: f32, c: u32) {
-        self.stroke(&PathBuilder::from_circle(x, y, r).unwrap(), w, c);
+        if self.side {
+            c.text(29., 34., 13., "Windows", INK);
+            let count = self.windows.len().to_string();
+            let width = c.measure(11.5, &count) + 13.;
+            c.rect(100., 25., width, 18., 9., 0xffffff20);
+            c.center(100. + width * 0.5, 34., 11.5, &count, MUTED);
+            if self.pages > 1 {
+                c.center(
+                    w / 2.,
+                    h - 32.,
+                    12.,
+                    &format!("{} / {}", self.page + 1, self.pages),
+                    MUTED,
+                );
+            }
+        }
+        if self.windows.is_empty() {
+            c.center(
+                w / 2.,
+                if self.side { 79. } else { 36. },
+                13.,
+                "No open windows",
+                MUTED,
+            );
+        }
+        for b in &self.buttons {
+            let (x, y, width, height) = (b.x as f32, b.y as f32, b.w as f32, b.h as f32);
+            let (cx, cy) = (x + width / 2., y + height / 2.);
+            let hot = self.hot == Some(b.target);
+            if hot {
+                c.rect(x, y, width, height, 13., 0xffffff25);
+            }
+            match b.target {
+                Target::Close => {
+                    c.line(cx - 4., cy - 4., cx + 4., cy + 4., 1.4, INK);
+                    c.line(cx - 4., cy + 4., cx + 4., cy - 4., 1.4, INK);
+                }
+                Target::Prev | Target::Next => {
+                    chevron(c, cx, cy, b.target == Target::Next);
+                }
+                Target::Back => {
+                    let g = self.selected.expect("back button needs a group");
+                    chevron(c, x + 12., cy, false);
+                    icon(c, &self.windows[self.groups[g][0]], x + 26., cy, 23.);
+                    c.line(
+                        x + width + 1.,
+                        cy - 11.,
+                        x + width + 1.,
+                        cy + 11.,
+                        1.,
+                        0xffffff3a,
+                    );
+                }
+                Target::Group(g) => {
+                    let group = &self.groups[g];
+                    let win = &self.windows[group[0]];
+                    let badge = if group.len() > 1 {
+                        group.len().to_string()
+                    } else {
+                        String::new()
+                    };
+                    let extra = if badge.is_empty() {
+                        0.
+                    } else {
+                        c.measure(11., &badge) + 20.
+                    };
+                    let name = fit(c, &win.name, 13., width - 47. - extra);
+                    let text = c.measure(13., &name);
+                    let l = cx - (34. + text + extra) / 2.;
+                    icon(c, win, l, cy, 25.);
+                    c.text(l + 34., cy, 13., &name, INK);
+                    if extra > 0. {
+                        let start = l + 34. + text + 8.;
+                        c.rect(start, cy - 9., extra - 8., 18., 9., 0xffffff24);
+                        c.center(start + (extra - 8.) / 2., cy, 11., &badge, INK);
+                    }
+                }
+                Target::Window(i) => {
+                    let win = &self.windows[i];
+                    if self.side {
+                        let (ix, iy, iw, ih) = b.preview_rect();
+                        c.rect(ix as f32, iy as f32, iw as f32, ih as f32, 8., 0xffffff19);
+                        icon(c, win, ix as f32 + (iw as f32 - 26.) / 2., cy, 26.);
+                        let title = fit(c, &win.title, 12.5, width - 76.);
+                        let app = fit(c, &win.name, 11., width - 76.);
+                        c.text(x + 67., cy - 8., 12.5, &title, INK);
+                        c.text(x + 67., cy + 9., 11., &app, MUTED);
+                    } else {
+                        if !hot {
+                            c.rect(x + 1., y + 2., width - 2., height - 4., 11., 0xffffff10);
+                        }
+                        let title = fit(c, &win.title, 12.5, width - 20.);
+                        c.center(cx, cy, 12.5, &title, INK);
+                    }
+                }
+            }
+        }
     }
 }
-fn icon(i: usize) -> Pixmap {
-    let n = (64. * DENSITY) as u32;
-    let mut g = Glyph(Pixmap::new(n, n).unwrap());
-    let colors = [
-        (0x63e5ffff, 0x006df7ff),
-        (0x7ed4ffff, 0x6550eaff),
-        (0xb3fffaff, 0x0b81f3ff),
-        (0x1f89ffff, 0x1ddcffff),
-        (WHITE, 0xe7eef9ff),
-        (0xff6c77ff, 0xe9004bff),
-        (0x435161ff, 0x13151cff),
-        (0x3ce3ffff, 0x0068f5ff),
-        (0xedf4ffff, 0x8e9cb0ff),
-    ];
-    if let Some(&(top, bottom)) = colors.get(i) {
-        for j in 1..=3 {
-            let s = j as f32;
-            g.fill(
-                &rounded(4. - s, 6. - s / 2., 56. + 2. * s, 56. + s, 17. + s),
-                0x00001004,
-                0x00011129,
-            );
-        }
-        let p = rounded(4., 4., 56., 56., 17.);
-        g.fill(&p, top, bottom);
-        g.stroke(&rounded(4.6, 4.6, 54.8, 54.8, 16.4), 1.1, 0xffffff66);
-        g.fill(&rounded(7., 6., 50., 22., 12.), 0xffffff36, 0xffffff00);
+
+fn chevron(c: &mut Canvas, cx: f32, cy: f32, right: bool) {
+    let d = if right { 2.5 } else { -2.5 };
+    c.line(cx - d, cy - 5., cx + d, cy, 1.6, INK);
+    c.line(cx + d, cy, cx - d, cy + 5., 1.6, INK);
+}
+
+fn icon(c: &mut Canvas, win: &Window, x: f32, cy: f32, size: f32) {
+    let y = cy - size / 2.;
+    if let Some(p) = &win.icon {
+        let s = c.scale;
+        let transform = Transform::from_row(
+            size * s / p.width() as f32,
+            0.,
+            0.,
+            size * s / p.height() as f32,
+            (x * s).round(),
+            (y * s).round(),
+        );
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        c.pix.draw_pixmap(0, 0, p.as_ref(), &paint, transform, None);
+    } else {
+        let palette = [
+            0x1688cbee, 0xc67735ee, 0x6478ddee, 0xc64073ee, 0x088c85ee, 0x8459bfee,
+        ];
+        let i = win
+            .key
+            .bytes()
+            .fold(0usize, |i, b| (i * 31 + b as usize) % palette.len());
+        c.rect(x, y, size, size, 7., 0xffffff70);
+        c.rect(x + 0.7, y + 0.7, size - 1.4, size - 1.4, 6.3, palette[i]);
+        let letter = win
+            .name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('?');
+        c.center(x + size / 2., cy, 13., &letter.to_string(), INK);
     }
-    match i {
-        0 => {
-            // Two sheets of paper tucked into the curved front of a folder.
-            g.fill(&rounded(11., 16., 19., 11., 3.), 0x186ceeff, 0x003da4ff);
-            g.fill(&rounded(11., 20., 42., 28., 5.), 0x1268e6ff, 0x053499ff);
-            g.fill(&rounded(15., 22., 33., 20., 3.), 0xb3e2ffff, 0x93c9ffff);
-            g.fill(&rounded(18., 25., 32., 17., 3.), WHITE, 0x96d4ffff);
-            let mut p = PathBuilder::new();
-            p.move_to(9., 31.);
-            p.quad_to(9., 28., 13., 28.);
-            p.line_to(51., 28.);
-            p.quad_to(55., 28., 55., 31.);
-            p.line_to(53., 46.);
-            p.quad_to(52., 49., 48., 49.);
-            p.line_to(16., 49.);
-            p.quad_to(12., 49., 11., 46.);
-            p.close();
-            let p = p.finish().unwrap();
-            g.fill(&p, 0xe0faffff, 0x66cdffff);
-            g.stroke(&p, 0.8, 0xffffffba);
+}
+
+fn fit(c: &Canvas, text: &str, size: f32, max: f32) -> String {
+    let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    if c.measure(size, &clean) <= max {
+        return clean;
+    }
+    let limit = max - c.measure(size, "…");
+    if limit < 0. {
+        return String::new();
+    }
+    let mut width = 0.;
+    let mut s = String::new();
+    for ch in clean.chars() {
+        width += c.measure(size, ch.encode_utf8(&mut [0; 4]));
+        if width > limit {
+            break;
         }
-        1 => {
-            g.disk(28., 28., 13., 0x2441bb50);
-            g.lines(&[(38., 39.), (48., 49.)], 6., 0x21145560);
-            g.lines(&[(38., 38.), (48., 48.)], 5.5, WHITE);
-            g.ring(28., 28., 13., 4.2, WHITE);
-            g.lines(
-                &[(45., 13.), (45., 21.), (45., 17.), (41., 17.), (49., 17.)],
-                2.7,
-                WHITE,
-            );
+        s.push(ch)
+    }
+    s.push('…');
+    s
+}
+
+// Stand-in glyphs for the offscreen preview. The Windows executable only
+// renders icons supplied by the OS and the fallback monograms above.
+#[cfg(any(not(windows), test))]
+fn sample_icon(name: &str) -> Pixmap {
+    let mut c = Canvas::new(24, 24, 2., 0, 0, 24, 24);
+    let color = match name {
+        "Edge" => 0x00a2caff,
+        "Notes" => 0xff9c44ff,
+        "Files" => 0x4e88ecff,
+        _ => 0xe44876ff,
+    };
+    c.rect(0., 0., 24., 24., 7., 0xffffff97);
+    c.rect(0.5, 0.5, 23., 23., 6.5, color);
+    match name {
+        "Edge" => {
+            c.rect(5., 5., 14., 14., 7., INK);
+            c.rect(6., 6., 12., 12., 6., color);
+            c.rect(9., 5., 6., 14., 3., INK);
+            c.rect(10., 6., 4., 12., 2., color);
+            c.line(6., 12., 18., 12., 1., INK);
         }
-        2 => {
-            g.disk(32., 33., 23., 0x08479e60);
-            g.fill(
-                &PathBuilder::from_circle(32., 32., 21.).unwrap(),
-                0x0eccefff,
-                0x0e57e5ff,
-            );
-            g.ring(32., 32., 21., 2.8, WHITE);
-            for k in 0..24 {
-                let (s, c) = (TAU * k as f32 / 24.).sin_cos();
-                let radius = if k % 3 == 0 { 14. } else { 16. };
-                g.lines(
-                    &[
-                        (32. + s * radius, 32. + c * radius),
-                        (32. + s * 18., 32. + c * 18.),
-                    ],
-                    1.15,
-                    0xffffffcf,
-                );
+        "Notes" => {
+            c.rect(6., 5., 12., 14., 2., INK);
+            c.rect(7., 6., 10., 12., 1., color);
+            for y in [8., 12., 16.] {
+                c.line(5., y, 8., y, 1., INK);
             }
-            g.fill(
-                &path(&[(18., 46.), (28., 28.), (36., 36.)], true),
-                WHITE,
-                0xbbd9ffff,
-            );
-            g.fill(
-                &path(&[(46., 18.), (28., 28.), (36., 36.)], true),
-                0xff293fff,
-                0xff5045ff,
-            );
+            c.line(11.5, 13., 18., 6.5, 4., color);
+            c.line(11.5, 13., 18., 6.5, 2., INK);
         }
-        3 => {
-            let p = rounded(11., 18., 42., 29., 5.);
-            g.fill(&p, 0xd0eaffff, WHITE);
-            for (x, inner) in [(13., 25.), (51., 39.)] {
-                g.lines(&[(x, 45.), (inner, 33.)], 1.7, 0x3592f5ff);
-            }
-            g.lines(&[(12., 21.), (32., 36.), (52., 21.)], 2.3, 0x3795edff);
-        }
-        4 => {
-            let palette = [
-                0xffaf02d8, 0xf34223d8, 0xe7116dd8, 0x9539bcd8, 0x407af9d8, 0x01c2dbd8, 0x53c820d8,
-                0xfde214d8,
-            ];
-            for (k, col) in palette.iter().enumerate() {
-                let (s, c) = (TAU * k as f32 / 8.).sin_cos();
-                g.lines(
-                    &[(32. + s * 6., 32. - c * 6.), (32. + s * 16., 32. - c * 16.)],
-                    13.,
-                    *col,
-                );
-            }
-            g.disk(32., 32., 3.5, WHITE);
-        }
-        5 => {
-            g.fill(
-                &path(&[(23., 20.), (46., 15.), (46., 23.), (23., 28.)], true),
-                WHITE,
-                WHITE,
-            );
-            for (x, y) in [(25., 44.), (44., 39.)] {
-                g.lines(&[(x, y - 22.), (x, y - 1.)], 4., WHITE);
-                g.fill(&rounded(x - 11., y - 5., 13., 10., 5.), WHITE, WHITE);
-            }
-        }
-        6 => {
-            for (k, col) in [0xff655fff, 0xffbe43ff, 0x45da75ff].into_iter().enumerate() {
-                g.disk(14. + k as f32 * 7., 14., 2.2, col);
-            }
-            g.lines(&[(17., 26.), (26., 34.), (17., 42.)], 3.5, WHITE);
-            g.lines(&[(31., 43.), (44., 43.)], 3.5, 0x76eac7ff);
-        }
-        7 => {
-            g.ring(32., 23., 8., 3., WHITE);
-            g.fill(&rounded(14., 22., 36., 27., 5.), WHITE, 0xcaefffff);
-            g.lines(&[(32., 28.), (32., 42.)], 3.4, 0x208bf7ff);
-            g.lines(&[(26., 36.), (32., 42.), (38., 36.)], 3.4, 0x208bf7ff);
-        }
-        8 => {
-            g.disk(32., 32., 22., 0x586475ff);
-            g.ring(32., 32., 21.5, 1., WHITE);
-            for k in 0..12 {
-                let (s, c) = (TAU * k as f32 / 12.).sin_cos();
-                g.lines(
-                    &[
-                        (32. + s * 13., 32. + c * 13.),
-                        (32. + s * 17., 32. + c * 17.),
-                    ],
-                    4.7,
-                    0xeaf1ffff,
-                );
-            }
-            g.ring(32., 32., 11.7, 5.3, 0xd9e4f3ff);
-            g.ring(32., 32., 6.8, 1., 0xb7c6deff);
+        "Files" => {
+            c.rect(5., 6., 6., 4., 1.5, INK);
+            c.rect(5., 8., 14., 10., 2., INK);
+            c.rect(6., 7., 4., 4., 0.5, color);
+            c.rect(6., 9., 12., 8., 1., color);
         }
         _ => {
-            let mut p = PathBuilder::new();
-            p.move_to(12., 14.);
-            p.line_to(52., 14.);
-            p.line_to(48., 53.);
-            p.cubic_to(48., 60., 16., 60., 16., 53.);
-            p.close();
-            let p = p.finish().unwrap();
-            g.fill(&p, 0xf6fcffdf, 0x9fb3d1ba);
-            g.stroke(&p, 1.4, 0xe8f4ffff);
-            for k in -2..=2 {
-                let d = k as f32;
-                g.lines(
-                    &[(32. + d * 6., 22.), (32. + d * 4.8, 50.)],
-                    2.5,
-                    0x17345549,
-                );
-            }
-            let lid = rounded(10., 8., 44., 11., 5.);
-            g.fill(&lid, WHITE, 0x9baac0ff);
-            g.stroke(&lid, 1.4, WHITE);
-            g.fill(&rounded(16., 11., 32., 4., 2.), 0x647b96ff, 0xb6c5d3ff);
+            c.rect(7., 14., 6., 5., 2.5, INK);
+            c.line(12.3, 16., 12.3, 5., 1.4, INK);
+            c.line(12.3, 5., 17., 8., 1.4, INK);
         }
     }
-    g.0
+    c.pix
+}
+
+// Desktop preview fixture. No synthetic entries are included in Windows builds.
+#[cfg(any(not(windows), test))]
+pub fn sample(side: bool, screen_w: i32, screen_h: i32) -> Switcher {
+    let windows = [
+        ("Edge", "Trip planner"),
+        ("Notes", "Ideas"),
+        ("Files", "Documents"),
+        ("Edge", "Research"),
+        ("Music", "Now playing"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (name, title))| Window {
+        id,
+        pid: id as u32,
+        key: name.into(),
+        name: name.into(),
+        title: title.into(),
+        icon: Some(sample_icon(name)),
+    })
+    .collect();
+    Switcher::new(windows, side, screen_w, screen_h)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn stable_slots_and_separator() {
-        for i in 0..APPS.len() {
-            assert_eq!(hit(center(i) as i32, 90), Some(i));
-        }
-        assert_eq!(hit(0, 90), None);
-        assert_eq!(hit(W / 2, 0), None);
-        assert_eq!(hit(W / 2, H), None);
-        assert_eq!(hit((center(8) + PITCH / 2. + GAP / 2.) as i32, 90), None);
-        assert_eq!(
-            hit_hover(center(3) as i32, 47, Some(center(3)), 1.),
-            Some(3)
-        );
+    fn many(n: usize, groups: usize, side: bool) -> Switcher {
+        let windows = (0..n)
+            .map(|id| Window {
+                id,
+                pid: id as u32,
+                key: format!("key-{}", id % groups),
+                name: "Identical name".into(),
+                title: "Same title".into(),
+                icon: None,
+            })
+            .collect();
+        Switcher::new(windows, side, 620, 520)
+    }
+    fn click(s: &mut Switcher, t: Target) -> Outcome {
+        let b = s
+            .buttons
+            .iter()
+            .find(|b| b.target == t)
+            .expect("missing button");
+        s.click(b.x + b.w / 2, b.y + b.h / 2)
     }
 
     #[test]
-    fn magnification_fits_and_never_overlaps() {
-        for x in 0..W {
-            let mut right = 0.;
-            for i in 0..APPS.len() {
-                let t = layout(i, Some(x as f32), 1.);
-                assert!(t.x - t.size / 2. >= right && t.y >= 37.);
-                right = t.x + t.size / 2.;
-                assert!(right < W as f32);
+    fn grouped_windows_stay_on_bottom_and_back_returns_to_apps() {
+        let mut s = sample(false, 620, 520);
+        let size = s.size();
+        assert_eq!(s.groups, vec![vec![0, 3], vec![1], vec![2], vec![4]]);
+        assert_eq!(s.buttons.len(), 4);
+        assert_eq!(s.click(80, 36), Outcome::Redraw);
+        assert_eq!(s.size(), size);
+        assert!(s.previews().is_empty());
+        assert_eq!(click(&mut s, Target::Window(3)), Outcome::Activate(3));
+        assert_eq!(click(&mut s, Target::Back), Outcome::Redraw);
+        assert_eq!(click(&mut s, Target::Group(3)), Outcome::Activate(4));
+    }
+
+    #[test]
+    fn distinct_keys_and_nonadjacent_windows_survive_paging() {
+        let mut s = many(50, 10, false);
+        assert_eq!(s.groups.len(), 10);
+        assert!(s.page(i32::MAX));
+        let app_page = s.page;
+        assert!(!s.page(1));
+        assert_eq!(click(&mut s, Target::Group(9)), Outcome::Redraw);
+        assert_eq!(s.page, 0);
+        assert_eq!(click(&mut s, Target::Next), Outcome::Redraw);
+        assert_eq!(click(&mut s, Target::Window(49)), Outcome::Activate(49));
+        assert_eq!(click(&mut s, Target::Prev), Outcome::Redraw);
+        assert!(!s.page(-1));
+        assert_eq!(click(&mut s, Target::Back), Outcome::Redraw);
+        assert_eq!(s.page, app_page);
+    }
+
+    #[test]
+    fn rail_previews_match_every_window_across_pages() {
+        let mut s = many(43, 2, true);
+        let mut count = 0;
+        loop {
+            for (i, x, y, w, h) in s.previews() {
+                assert_eq!(i, count);
+                assert_eq!(s.click(x, y), Outcome::Activate(i));
+                assert_eq!(s.click(x + w - 1, y + h - 1), Outcome::Activate(i));
+                count += 1;
+            }
+            if !s.page(1) {
+                break;
+            }
+        }
+        assert_eq!(count, 43);
+        assert_eq!(click(&mut s, Target::Close), Outcome::Close);
+    }
+    #[test]
+    fn empty_state_and_hover_do_not_activate_anything() {
+        let mut s = Switcher::default();
+        assert_eq!(s.click(100, 36), Outcome::None);
+        assert!(!s.page(1));
+        let mut s = sample(true, 620, 520);
+        assert!(!s.hover(0, 0));
+        assert!(s.hover(40, 80));
+        assert!(!s.hover(41, 82));
+        assert!(s.hover(41, 130));
+        assert!(s.hover(-1, -1));
+        assert_eq!(s.click(1, 1), Outcome::None);
+        assert_eq!(s.click(1000, 1000), Outcome::None);
+    }
+    #[test]
+    fn buttons_in_bounds_and_nonoverlapping() {
+        for n in 0..40 {
+            for side in [true, false] {
+                let mut s = many(n, 15, side);
+                loop {
+                    let (w, h) = s.size();
+                    assert!(w <= 620 && h <= 380);
+                    for (i, b) in s.buttons.iter().enumerate() {
+                        assert!(
+                            b.x >= MARGIN
+                                && b.y >= MARGIN
+                                && b.x + b.w <= w - MARGIN
+                                && b.y + b.h <= h - MARGIN
+                        );
+                        for other in &s.buttons[..i] {
+                            assert!(
+                                b.x + b.w <= other.x
+                                    || other.x + other.w <= b.x
+                                    || b.y + b.h <= other.y
+                                    || other.y + other.h <= b.y
+                            );
+                        }
+                    }
+                    if !s.page(1) {
+                        break;
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn icon_tiles_have_alpha() {
-        for i in 0..APPS.len() {
-            let p = icon(i);
-            assert_eq!(p.pixel(0, 0).unwrap().alpha(), 0);
-            assert!(p.pixel(64, 64).unwrap().alpha() > 100);
-        }
-    }
-    #[test]
-    fn premultiplied_scaling_matches_reference() {
-        let icon = icon(1);
-        for scale in [0.38, 0.65, 1.33] {
-            let mut expected = Pixmap::new(170, 178).unwrap();
-            expected.fill(rgba(0x2f3441af));
-            let mut actual = expected.clone();
-            blit(&mut actual, &icon, -2.3, 3.1, scale, scale);
-            let paint = tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..Default::default()
-            };
-            expected.draw_pixmap(
-                0,
-                0,
-                icon.as_ref(),
-                &paint,
-                Transform::from_scale(scale, scale).post_translate(-2.3, 3.1),
-                None,
+    fn unicode_labels_fit_and_native_icons_scale() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut s = sample(true, 620, 520);
+            let (w, h) = s.size();
+            let mut c = Canvas::new(w, h, scale, 8, 80, 620, 520);
+            let label = fit(
+                &c,
+                "音楽 🦀 café — A very long title with a newline\n",
+                13.,
+                68.,
             );
-            let diff: usize = actual
-                .data()
-                .iter()
-                .zip(expected.data())
-                .map(|(&a, &b)| a.abs_diff(b) as usize)
-                .sum();
-            assert!(
-                diff < expected.data().len(),
-                "mean channel difference exceeds one level"
-            );
-            assert!(actual
+            assert!(label.ends_with('…'));
+            assert!(c.measure(13., &label) <= 68.01);
+            let mut p = Pixmap::new(48, 48).unwrap();
+            p.fill(tiny_skia::Color::from_rgba8(10, 160, 32, 255));
+            s.windows[0].icon = Some(p);
+            s.draw(&mut c);
+            let pos = (80. * scale) as usize * c.pix.width() as usize + (48. * scale) as usize;
+            assert_eq!(&c.pix.data()[pos * 4..pos * 4 + 4], &[10, 160, 32, 255]);
+            assert!(c
+                .pix
                 .data()
                 .chunks_exact(4)
-                .all(|px| px[..3].iter().all(|&c| c <= px[3])));
+                .all(|p| p[3] > 0 && p[..3].iter().all(|&v| v <= p[3])));
         }
     }
 }
