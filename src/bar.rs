@@ -100,13 +100,16 @@ pub fn right(c: &mut Canvas, time: &str, battery: Option<u8>) {
 
 /// Win32 passes clicks through fully transparent pixels. Keep a single alpha
 /// unit across the grip, including fractional pixels rounded up at high DPI.
-pub fn grip(c: &mut Canvas, side: bool) {
+pub fn grip(c: &mut Canvas, side: bool, line: bool) {
     let (width, height, x, y, w, h) = if side {
         (24., 94., 10.5, 18., 3., 58.)
     } else {
         (120., 26., 18., 11.5, 84., 3.)
     };
     c.rect(-1., -1., width + 2., height + 2., 0., 0x0000_0001);
+    if !line {
+        return;
+    }
     for (spread, shade) in [(2., 0x0710_2d0d), (1., 0x0710_2d1c)] {
         c.rect(
             x - spread,
@@ -140,7 +143,14 @@ mod tests {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             for (side, w, h) in [(true, 24, 94), (false, 120, 26)] {
                 let mut c = Canvas::new(w, h, scale, 0, 0, 1440, 900);
-                grip(&mut c, side);
+                grip(&mut c, side, false);
+                assert!(c
+                    .pix
+                    .pixels()
+                    .iter()
+                    .all(|p| p.alpha() == 1 && p.red() == 0 && p.green() == 0 && p.blue() == 0));
+                c.pix.data_mut().fill(0);
+                grip(&mut c, side, true);
                 let pixels = c.pix.pixels();
                 assert!(pixels.iter().all(|p| p.alpha() > 0));
                 assert_eq!(pixels[0].alpha(), 1);

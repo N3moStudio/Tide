@@ -13,11 +13,17 @@ Tide is a portable desktop companion written in Rust. Two glass corners and two 
 
 If a forced exit leaves the taskbar hidden, use **Windows Settings → Personalization → Taskbar → Taskbar behaviors**. The optional wallpaper feature requires a single accessible local JPG, PNG or BMP for all displays. It saves its original path in `%LOCALAPPDATA%\Tide\previous-wallpaper.txt`. Keep the original image in place. If another app changes the wallpaper in the meantime, use that path to restore it manually.
 
+## When the white lines appear
+
+Both lines appear on an unobstructed desktop by default. Minimized windows, background processes and apps entirely on another monitor do not hide them. With a regular app visible on the primary display, both lines disappear and the small hover areas still work. In fullscreen the areas and both corners hide too.
+
+In the upper-left **Tide** menu, uncheck **Show left line on desktop** or **Show bottom line on desktop** independently to hide either hint even on the wallpaper. These choices and **Live window previews** are saved in `%LOCALAPPDATA%\Tide\appearance.v1`. Quitting Tide closes the companion only. It leaves other apps running.
+
 ## Controls
 
 - **Bottom line** — hover for 80 ms or click. Click a single-window app to focus or restore it. An app with a count shows its windows in the same bar. Pick a title or use the back arrow to return to apps. Use the arrows on long lists.
 - **Left line** — choose a window directly from the list. It uses Windows Desktop Window Manager thumbnails when available. An icon or initials are the fallback. Disable **Live window previews** in the Tide menu if desired. Window titles come from Windows, including minimized windows. Hidden system windows, other virtual desktops marked as cloaked and most helper windows are filtered out. Browser tabs stay inside the browser.
-- **Tide** — wallpaper, taskbar, live previews, CPU and memory measurement, about and quit. Right-clicking a Tide surface also opens this menu.
+- **Tide** — desktop line visibility, wallpaper, taskbar, live previews, CPU and memory measurement, about and quit. Right-clicking a Tide surface also opens this menu.
 - **Magnifying glass** or **Ctrl+Alt+Space** when available — find Start menu shortcuts and built-in actions. Type, use the arrow keys and press Enter. Tide doesn't execute typed commands or index private documents.
 - **Clock** — volume, mute, brightness on compatible internal screens, audio output, media transport and settings shortcuts. Release sliders to apply changes. Device and media state refresh on open. Connectivity, Focus, Night light and audio output open Windows settings. Unsupported brightness opens Display settings.
 - **Dismiss** — move off the app or window panel for about a third of a second. Press Escape in focused search or controls, click outside, or click their button again. Fullscreen notifications hide the corners and edges. Windows handles other apps' restore and activation animations.

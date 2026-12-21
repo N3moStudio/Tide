@@ -126,16 +126,25 @@ jobs:
               Exercise(p, "Tide", "Tide Search", false);
               Exercise(p, "Tide Clock", "Tide Control Center", false);
               Cycle(p);
+              // Simulate Explorer entering and leaving a fullscreen app. Both
+              // corners and both grip windows must be completely hidden.
+              Send(bar, 0x8003, 2, 1);
+              foreach (string name in new[] { "Tide", "Tide Clock", "Tide Dock", "Tide Windows", "Tide Switcher" })
+                Wait(p, name, false);
+              Send(bar, 0x8003, 2, 0);
+              Wait(p, "Tide", true);
+              Wait(p, "Tide Clock", true);
+              Cycle(p);
               Thread.Sleep(1000);
               p.Refresh();
               long gdi = GetGuiResources(p.Handle, 0), user = GetGuiResources(p.Handle, 1);
               int handles = p.HandleCount;
               long mem = p.PrivateMemorySize64;
-              for (int i = 0; i < 16; ++i) Cycle(p);
+              for (int i = 0; i < 64; ++i) Cycle(p);
               Thread.Sleep(1000);
               p.Refresh();
               long gdi2 = GetGuiResources(p.Handle, 0), user2 = GetGuiResources(p.Handle, 1);
-              string summary = String.Format("32 switcher cycles. GDI {0} to {1}. USER {2} to {3}. Handles {4} to {5}. Private change {6:F2} MiB.",
+              string summary = String.Format("128 switcher cycles. GDI {0} to {1}. USER {2} to {3}. Handles {4} to {5}. Private change {6:F2} MiB.",
                 gdi, gdi2, user, user2, handles, p.HandleCount, (p.PrivateMemorySize64 - mem) / 1048576.0);
               Console.WriteLine(summary);
               if (gdi == 0 || user == 0 || gdi2 == 0 || user2 == 0)

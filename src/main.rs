@@ -8,6 +8,8 @@ mod desktop;
 mod device;
 mod dock;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod prefs;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod reveal;
 mod search;
 mod wall;
@@ -58,6 +60,11 @@ fn main() {
     } else {
         Some(Edge::Bottom)
     };
+    let settings = prefs::Preferences {
+        bottom: !has("--hide-bottom"),
+        left: !has("--hide-left"),
+        ..Default::default()
+    };
     for edge in [Edge::Left, Edge::Bottom] {
         if Some(edge) == active {
             let mut switch = dock::sample(edge == Edge::Left, sw, sh);
@@ -67,10 +74,10 @@ fn main() {
             let (w, h) = switch.size();
             let (x, y) = edge.at(sw, sh, (w, h));
             window(w, h, x, y, &|c| switch.draw(c));
-        } else {
+        } else if settings.line(edge, true, false) {
             let (w, h) = edge.grip();
             let (x, y) = edge.at(sw, sh, (w, h));
-            window(w, h, x, y, &|c| bar::grip(c, edge == Edge::Left));
+            window(w, h, x, y, &|c| bar::grip(c, edge == Edge::Left, true));
         }
     }
     if has("--search") {

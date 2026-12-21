@@ -1,6 +1,7 @@
 //! All UI mutations happen in the message pump. The app sleeps in GetMessageW
 //! between input, clock changes and desktop notifications.
 mod apps;
+use crate::prefs::Preferences;
 mod native;
 use crate::reveal::{self, Edge, Intent};
 use crate::{
@@ -31,7 +32,7 @@ const COUNT: usize = 7;
 const TIME: usize = 1;
 const FRAME: usize = 2;
 const LAYOUT: usize = 3;
-const CHECK_FULL: usize = 4;
+const CHECK_DESKTOP: usize = 4;
 const TRACK: usize = 5;
 const ARM: usize = 6;
 const DRAG: usize = 7;
@@ -70,7 +71,8 @@ struct Ui {
     drag: Option<Action>,
     intent: Intent,
     switch: dock::Switcher,
-    live: bool,
+    prefs: Preferences,
+    clear: bool,
     thumbs: Vec<Thumbnail>,
     bottom: i32,
     transition: Option<Motion>,
@@ -139,6 +141,7 @@ impl Ui {
         self.dismiss();
         self.refresh();
         self.full = apps::fullscreen();
+        self.clear = apps::desktop_clear();
         for i in [BAR, CLOCK, DOCK, SIDE] {
             self.paint(i);
         }
@@ -166,6 +169,16 @@ impl Ui {
                 self.dismiss();
             }
             self.visibility();
+        }
+    }
+    unsafe fn check_desktop(&mut self) {
+        let full = apps::fullscreen();
+        let clear = !full && apps::desktop_clear();
+        if self.clear != clear || self.full != full {
+            self.clear = clear;
+            self.set_fullscreen(full);
+            self.paint(DOCK);
+            self.paint(SIDE);
         }
     }
     unsafe fn refresh(&mut self) {
@@ -216,7 +229,11 @@ impl Ui {
                 bar::right(&mut c, &time, power);
                 SetTimer(self.h[BAR], TIME, delay, None);
             }
-            DOCK | SIDE => bar::grip(&mut c, i == SIDE),
+            DOCK | SIDE => bar::grip(
+                &mut c,
+                i == SIDE,
+                self.prefs.line(edge(i).unwrap(), self.clear, self.full),
+            ),
             SWITCH => self.switch.draw(&mut c),
             PANEL => controls::draw(&mut c, &self.state, self.hover),
             _ => self.search.draw(&mut c),
@@ -228,7 +245,8 @@ impl Ui {
     }
     unsafe fn sync_previews(&mut self) {
         self.thumbs.clear();
-        if self.live && self.intent.shown == Some(Edge::Left) && self.transition.is_none() {
+        if self.prefs.previews && self.intent.shown == Some(Edge::Left) && self.transition.is_none()
+        {
             self.thumbs = thumbnails(self.h[SWITCH], &self.switch, self.scale);
         }
     }
@@ -295,6 +313,10 @@ impl Ui {
         self.open_surface(i);
     }
     unsafe fn reveal(&mut self, e: Edge) {
+        if !self.full && apps::fullscreen() {
+            self.set_fullscreen(true);
+            return;
+        }
         if self.full || self.intent.shown == Some(e) {
             return;
         }
@@ -467,8 +489,19 @@ impl Ui {
         let about = format!(
             "Tide 0.2   ·   Native Rust for Windows 11\n\nLeft line for windows, bottom line for apps. Select a counted app to choose its window below. Click the clock for controls. {}\n\nAuto-hide resets when you quit normally. Restore the wallpaper from the Tide menu.",
             if self.hotkey {"Ctrl+Alt+Space opens search."}else{"Use the magnifying glass to search."});
-        match menu(self.h[BAR], restore, self.live) {
-            3 => self.live = !self.live,
+        match menu(self.h[BAR], restore, self.prefs) {
+            choice @ (3 | 11 | 12) => {
+                match choice {
+                    11 => self.prefs.bottom = !self.prefs.bottom,
+                    12 => self.prefs.left = !self.prefs.left,
+                    _ => self.prefs.previews = !self.prefs.previews,
+                }
+                self.paint(DOCK);
+                self.paint(SIDE);
+                if self.prefs.save().is_err() {
+                    tell("Your choice applies for this session. Tide could not save it in Local AppData.")
+                }
+            }
             5 => open("ms-settings:taskbar"),
             9 => {
                 let old = auto_hidden(self.h[BAR]);
@@ -663,7 +696,7 @@ impl Ui {
             TIME => self.paint(CLOCK),
             FRAME => self.animate(),
             LAYOUT => self.layout(),
-            CHECK_FULL => self.set_fullscreen(apps::fullscreen()),
+            CHECK_DESKTOP => self.check_desktop(),
             ARM => {
                 let under = self.pointer_window().and_then(edge);
                 if let Some(e) = self.intent.confirm(under) {
@@ -686,6 +719,7 @@ impl Ui {
     }
     unsafe fn pump(&mut self) {
         let bar = self.h[BAR];
+        let _watch = DesktopWatch::new(bar);
         let shell = RegisterWindowMessageW(wide("SHELLHOOK").as_ptr());
         RegisterShellHookWindow(bar);
         let mut msg = MSG::default();
@@ -736,6 +770,9 @@ impl Ui {
                 APPBAR => match w as u32 {
                     ABN_FULLSCREENAPP => {
                         self.set_fullscreen(l != 0);
+                        if l == 0 {
+                            self.check_desktop();
+                        }
                     }
                     ABN_POSCHANGED => {
                         SetTimer(bar, LAYOUT, 150, None);
@@ -842,9 +879,9 @@ impl Ui {
                 n if n != 0 && n == shell => {
                     if matches!(
                         w as u32 & 0x7fff,
-                        HSHELL_WINDOWACTIVATED | HSHELL_WINDOWDESTROYED
+                        HSHELL_WINDOWACTIVATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWCREATED
                     ) {
-                        SetTimer(bar, CHECK_FULL, 120, None);
+                        SetTimer(bar, CHECK_DESKTOP, 120, None);
                     }
                 }
                 _ => {
@@ -880,7 +917,8 @@ unsafe fn start() -> Result<(), String> {
         intent: Intent::default(),
         switch: dock::Switcher::default(),
         thumbs: Vec::new(),
-        live: true,
+        prefs: Preferences::load(),
+        clear: false,
         bottom: 1,
         prior_auto: None,
         transition: None,

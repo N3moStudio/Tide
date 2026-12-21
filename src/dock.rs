@@ -626,6 +626,23 @@ mod tests {
         assert_eq!(s.click(1000, 1000), Outcome::None);
     }
     #[test]
+    fn load_1000_snapshots_and_large_groups() {
+        for n in 0..1000 {
+            let mut s = many(128, 16, n % 2 == 0);
+            assert!(s.page(i32::MAX));
+            assert!(!s.page(1));
+            if s.side {
+                assert_eq!(s.previews().last().unwrap().0, 127);
+                assert_eq!(click(&mut s, Target::Window(127)), Outcome::Activate(127));
+            } else {
+                assert_eq!(click(&mut s, Target::Group(15)), Outcome::Redraw);
+                assert!(s.page(i32::MAX));
+                assert_eq!(click(&mut s, Target::Window(127)), Outcome::Activate(127));
+            }
+        }
+    }
+
+    #[test]
     fn buttons_in_bounds_and_nonoverlapping() {
         for n in 0..40 {
             for side in [true, false] {

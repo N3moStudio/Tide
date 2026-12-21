@@ -288,14 +288,17 @@ pub unsafe fn leave(h: HWND) {
     };
     TrackMouseEvent(&mut e);
 }
-pub unsafe fn menu(h: HWND, restore: bool, previews: bool) -> i32 {
+pub unsafe fn menu(h: HWND, restore: bool, prefs: Preferences) -> i32 {
     let auto = appbar(h, ABM_GETSTATE) as u32 & ABS_AUTOHIDE != 0;
     let m = CreatePopupMenu();
     if m.is_null() {
         return 0;
     }
     for (id, text) in [
+        (11, "Show bottom line on desktop"),
+        (12, "Show left line on desktop"),
         (3, "Live window previews"),
+        (0, ""),
         (9, "Auto-hide Windows taskbar"),
         (5, "Taskbar settings…"),
         (
@@ -313,7 +316,11 @@ pub unsafe fn menu(h: HWND, restore: bool, previews: bool) -> i32 {
     ] {
         let opt = if id == 0 {
             MF_SEPARATOR
-        } else if (id == 3 && previews) || (id == 9 && auto) {
+        } else if (id == 3 && prefs.previews)
+            || (id == 11 && prefs.bottom)
+            || (id == 12 && prefs.left)
+            || (id == 9 && auto)
+        {
             MF_CHECKED
         } else {
             MF_STRING
@@ -459,4 +466,61 @@ pub unsafe fn set_auto(h: HWND, on: bool) -> bool {
         ..Default::default()
     };
     SHAppBarMessage(ABM_SETSTATE, &mut data) != 0
+}
+
+// Out-of-context events execute on the thread that installed the watch.
+// Coalesce duplicate notifications into one desktop check after the shell
+// settles. No global mouse hook and no periodic window enumeration.
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+thread_local! {static WATCH_TARGET:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};}
+unsafe extern "system" fn changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let target = WATCH_TARGET.get();
+    if !target.is_null() {
+        SetTimer(target, CHECK_DESKTOP, 100, None);
+    }
+}
+pub struct DesktopWatch(Vec<HWINEVENTHOOK>);
+impl DesktopWatch {
+    pub unsafe fn new(target: HWND) -> Self {
+        WATCH_TARGET.set(target);
+        let mut hooks = Vec::new();
+        for (from, to) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+        ] {
+            let hook = SetWinEventHook(
+                from,
+                to,
+                null_mut(),
+                Some(changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if !hook.is_null() {
+                hooks.push(hook);
+            }
+        }
+        Self(hooks)
+    }
+}
+impl Drop for DesktopWatch {
+    fn drop(&mut self) {
+        WATCH_TARGET.set(null_mut());
+        for &hook in &self.0 {
+            unsafe {
+                UnhookWinEvent(hook);
+            }
+        }
+    }
 }

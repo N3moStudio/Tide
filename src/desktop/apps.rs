@@ -294,6 +294,54 @@ pub unsafe fn activate(window: &Window) -> bool {
     SetForegroundWindow(target) != 0
 }
 
+// Stop at the first visible app on the primary monitor. A minimized
+// app remains in the switcher but cannot cover the wallpaper. Don't ask
+// for icons, read titles or open process handles on this fast path.
+fn intersects(r: RECT, w: i32, h: i32) -> bool {
+    r.right > r.left && r.bottom > r.top && r.left < w && r.top < h && r.right > 0 && r.bottom > 0
+}
+unsafe fn covers_wallpaper(hwnd: HWND, w: i32, h: i32) -> bool {
+    if IsWindowVisible(hwnd) == 0
+        || IsIconic(hwnd) != 0
+        || pid(hwnd) == GetCurrentProcessId()
+        || hwnd == GetShellWindow()
+        || !eligible(
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            !GetWindow(hwnd, GW_OWNER).is_null(),
+        )
+    {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    GetWindowRect(hwnd, &mut bounds) != 0
+        && intersects(bounds, w, h)
+        && !shell(&class_name(hwnd))
+        && !cloaked(hwnd)
+        && (GetWindowTextLengthW(hwnd) > 0 || hwnd == GetForegroundWindow())
+}
+struct Coverage {
+    w: i32,
+    h: i32,
+    clear: bool,
+}
+unsafe extern "system" fn check_coverage(hwnd: HWND, data: isize) -> i32 {
+    let state = &mut *(data as *mut Coverage);
+    if covers_wallpaper(hwnd, state.w, state.h) {
+        state.clear = false;
+        return 0;
+    }
+    1
+}
+pub unsafe fn desktop_clear() -> bool {
+    let mut state = Coverage {
+        w: GetSystemMetrics(SM_CXSCREEN),
+        h: GetSystemMetrics(SM_CYSCREEN),
+        clear: true,
+    };
+    EnumWindows(Some(check_coverage), &mut state as *mut Coverage as isize);
+    state.clear
+}
+
 fn covers_primary(r: RECT, width: i32, height: i32) -> bool {
     r.left <= 0 && r.top <= 0 && r.right >= width && r.bottom >= height
 }
@@ -345,8 +393,8 @@ mod tests {
                 class.lpszClassName,
                 name,
                 WS_OVERLAPPEDWINDOW,
-                -6000,
-                -6000,
+                72,
+                72,
                 320,
                 180,
                 null_mut(),
@@ -406,6 +454,14 @@ mod tests {
                     .iter()
                     .any(|w| w.title == "Minimized" && unsafe { IsIconic(w.id as HWND) } != 0)
             {
+                for window in &windows {
+                    let covered = unsafe { covers_wallpaper(window.id as HWND, 1920, 1080) };
+                    assert_eq!(
+                        covered,
+                        window.title == "Visible",
+                        "minimized windows should not hide the lines"
+                    );
+                }
                 ready = true;
                 for window in windows {
                     unsafe {
@@ -419,7 +475,7 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
-        panic!("timed out checking offscreen test windows (ready = {ready})");
+        panic!("timed out checking synthetic test windows (ready = {ready})");
     }
 
     #[test]
@@ -443,6 +499,32 @@ mod tests {
         assert!(!eligible(0, true));
         assert!(shell("WorkerW"));
         assert!(!shell("CabinetWClass"));
+    }
+    #[test]
+    fn app_must_intersect_the_primary_display() {
+        for (x, y, w, h, want) in [
+            (0, 0, 500, 300, true),
+            (-499, 10, 500, 300, true),
+            (-500, 10, 500, 300, false),
+            (1920, 0, 300, 300, false),
+            (0, 1080, 800, 300, false),
+            (99, 99, 0, 0, false),
+            (1919, 1079, 200, 300, true),
+        ] {
+            assert_eq!(
+                intersects(
+                    RECT {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h
+                    },
+                    1920,
+                    1080
+                ),
+                want
+            );
+        }
     }
     #[test]
     fn counts_only_primary_coverage() {
